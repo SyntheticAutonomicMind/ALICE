@@ -138,6 +138,8 @@ class _CachedModel:
    # Estimated VRAM footprint (bytes) after loading.  Used to decide
    # how many models can coexist in GPU memory without guessing.
    vram_footprint_bytes: int = 0
+   # Estimated RAM footprint (bytes) while offloaded to the CPU cache.
+   cpu_footprint_bytes: int = 0
 
 # AMD ROCm gfx1103 (Phoenix APU) compatibility settings
 # CRITICAL: MIOPEN_DEBUG_FIND_ALL=0 prevents GPU hangs during MIOpen solver search
@@ -145,6 +147,29 @@ class _CachedModel:
 if "MIOPEN_DEBUG_FIND_ALL" not in os.environ:
     os.environ["MIOPEN_DEBUG_FIND_ALL"] = "0"
     logger.info("Set MIOPEN_DEBUG_FIND_ALL=0 for AMD GPU compatibility")
+
+
+# Ceiling on physical RAM the CPU-offload cache may occupy, as a fraction.
+#
+# A model count cannot express this.  The default that is trivial on a
+# workstation with 114 GB is fatal on a 25 GB laptop, where two SDXL
+# pipelines parked in CPU RAM exhaust physical memory and the OOM killer
+# reaps the process mid-generation.
+#
+# One conservative fraction covers every layout.  Sizing it higher would
+# require knowing whether the GPU's memory comes from the same pages as RAM,
+# which sysfs cannot answer reliably: a discrete card also exposes a GTT
+# aperture, and gfx1102 ships as both an APU and a discrete GPU.  The rest of
+# RAM is left for the GPU working set and the system.
+_CPU_CACHE_RAM_FRACTION = 0.35
+
+
+def _total_physical_bytes() -> int:
+    """Physical RAM in bytes, or 0 if it cannot be determined."""
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError, AttributeError):
+        return 0
 
 # AMD-specific workarounds: only apply when the GPU is actually AMD.
 # torch.cuda.is_available() is True for both NVIDIA (CUDA) and AMD (ROCm),
@@ -860,6 +885,13 @@ class PyTorchBackend(BaseBackend):
         # keeping several full pipelines in CPU memory is trivial.
         self._cpu_cache: "OrderedDict[str, _CachedModel]" = OrderedDict()
         self._max_cpu_cached_models: int = max_cpu_cached_models
+        # Running total of RAM held by the CPU cache, so the byte budget below
+        # can be enforced without walking every pipeline.
+        self._cpu_cache_bytes: int = 0
+        # RAM the CPU cache may occupy.  max_cpu_cached_models caps how many
+        # models are kept warm; this caps how much memory that is allowed to
+        # cost, which is what actually protects small machines.
+        self._cpu_cache_budget_bytes: int = self._compute_cpu_cache_budget()
         
         # Periodic gc counter — full gc.collect() runs every N generations,
         # not every generation, to avoid blocking the event loop.
@@ -1343,16 +1375,80 @@ class PyTorchBackend(BaseBackend):
         if optimizations_applied:
             logger.info("Memory optimizations enabled: %s", ", ".join(optimizations_applied))
     
+    def _make_room_for(self, model_key: str, estimated_vram: int) -> None:
+        """Free GPU memory so ``model_key`` can be loaded.
+
+        Evicts other cached models, oldest first, until the requested model
+        fits within ``max_cached_models`` and the VRAM threshold.  The
+        requested model is never a candidate for eviction, even when nothing
+        else can be freed.
+
+        Args:
+            model_key: Cache key of the model a request is waiting on.
+            estimated_vram: Bytes the requested model is expected to need.
+        """
+        # Cache-count limit: release other models until we are under the cap.
+        while len(self._model_cache) >= self._max_cached_models:
+            logger.info("Cache full (%d/%d), evicting LRU model",
+                        len(self._model_cache), self._max_cached_models)
+            if self._evict_lru(1, move_to_cpu=True, protect=model_key) == 0:
+                break
+
+        # VRAM limit: release more if the requested model would not fit.
+        free_vram = self._get_free_vram_bytes()
+        if free_vram is None or self._vram_evict_threshold_gb <= 0:
+            return
+
+        threshold_bytes = int(self._vram_evict_threshold_gb * (1024 ** 3))
+        needed = estimated_vram + threshold_bytes
+        while free_vram is not None and free_vram < needed:
+            if self._evictable_key(model_key) is None:
+                # Only the requested model is cached.  Nothing else can be
+                # freed; loading it is still better than refusing the request.
+                if estimated_vram > free_vram:
+                    logger.warning(
+                        "Low on GPU memory (free=%.1f GB, %s needs ~%.1f GB) "
+                        "and no other model can be evicted",
+                        free_vram / (1024 ** 3),
+                        Path(model_key).name,
+                        estimated_vram / (1024 ** 3),
+                    )
+                break
+            logger.info("VRAM insufficient (free=%.1f GB, need=%.1f GB), "
+                        "evicting LRU model",
+                        free_vram / (1024 ** 3), needed / (1024 ** 3))
+            if self._evict_lru(1, move_to_cpu=True, protect=model_key) == 0:
+                break
+            free_vram = self._get_free_vram_bytes()
+
+    def _reclaimable_pool_bytes(self) -> int:
+        """Bytes held by the caching allocator but not by any live tensor.
+
+        PyTorch returns freed blocks to its own pool rather than to the
+        driver, so the next allocation reuses them without a round trip.
+        """
+        try:
+            return max(torch.cuda.memory_reserved() - torch.cuda.memory_allocated(), 0)
+        except Exception:
+            return 0
+
     def _get_free_vram_bytes(self) -> Optional[int]:
-        """Get free VRAM in bytes.
-        
+        """Get GPU memory available to the next allocation, in bytes.
+
         Returns None if not on GPU or unable to determine.
+
+        torch.cuda.mem_get_info() reports driver-level free memory and
+        excludes blocks the caching allocator reserved but no longer holds.
+        Those blocks are reusable, so counting them is what lets a new model
+        coexist with memory a previous generation left behind.  Omitting them
+        makes a box that just finished generating look nearly full, and the
+        eviction check then releases models that would have fit.
         """
         if self._device != "cuda":
             return None
         try:
             free, _total = torch.cuda.mem_get_info()
-            return free
+            return free + self._reclaimable_pool_bytes()
         except Exception:
             pass
         # Fallback: try rocm-smi for ROCm
@@ -1403,7 +1499,20 @@ class PyTorchBackend(BaseBackend):
             pass
         return None
 
-    def _evict_lru(self, count: int = 1, move_to_cpu: bool = True) -> int:
+    def _evictable_key(self, protect: Optional[str] = None) -> Optional[str]:
+        """Least-recently-used cache key that is allowed to be evicted.
+
+        ``protect`` is the model a request is waiting on.  It must never be
+        chosen as the victim: evicting the model we are about to load would
+        offload it to CPU RAM and then copy it straight back.
+        """
+        for key in self._model_cache:
+            if key != protect:
+                return key
+        return None
+
+    def _evict_lru(self, count: int = 1, move_to_cpu: bool = True,
+                   protect: Optional[str] = None) -> int:
         """Evict least-recently-used models from the GPU VRAM cache.
 
         When ``move_to_cpu`` is True (the default) evicted models are
@@ -1416,14 +1525,19 @@ class PyTorchBackend(BaseBackend):
             count: Number of LRU models to evict (may evict fewer).
             move_to_cpu: If True, store evicted models in the CPU cache
                 instead of deleting them outright.
+            protect: Cache key that must not be evicted (the model a
+                request is waiting on).
 
         Returns:
             Number of models actually evicted from VRAM.
         """
         evicted = 0
         for _ in range(min(count, len(self._model_cache))):
-            # OrderedDict: first item is LRU
-            lru_key, lru_model = self._model_cache.popitem(last=False)
+            # OrderedDict iterates LRU-first
+            lru_key = self._evictable_key(protect)
+            if lru_key is None:
+                break
+            lru_model = self._model_cache.pop(lru_key)
             logger.info("Evicting LRU cached model: %s", lru_model.model_path.name)
 
             if move_to_cpu:
@@ -1490,6 +1604,7 @@ class PyTorchBackend(BaseBackend):
                 cached.compel = None
             cached.pipeline = cached.pipeline.to("cpu")
             cached.vram_footprint_bytes = 0  # No longer in VRAM
+            cached.cpu_footprint_bytes = self._estimate_cpu_footprint(cached)
         except Exception as e:
             logger.warning("Failed to offload %s to CPU: %s. Deleting instead.",
                            cached.model_path.name, e)
@@ -1500,13 +1615,50 @@ class PyTorchBackend(BaseBackend):
             cached.pipeline = None
             return
 
-        # Enforce CPU cache size limit
         self._cpu_cache[model_key] = cached
         self._cpu_cache.move_to_end(model_key)
-        while len(self._cpu_cache) > self._max_cpu_cached_models:
-            cpu_key, cpu_model = self._cpu_cache.popitem(last=False)
-            logger.info("Evicting CPU-cached model (CPU cache full): %s",
-                        cpu_model.model_path.name)
+        self._cpu_cache_bytes += cached.cpu_footprint_bytes
+        self._enforce_cpu_cache_limits()
+
+    def _compute_cpu_cache_budget(self) -> int:
+        """RAM the CPU-offload cache may occupy, in bytes.
+
+        Derived from physical memory rather than a model count, so the same
+        configuration is safe on a 25 GB laptop and a 114 GB workstation.
+        """
+        total = _total_physical_bytes()
+        if total <= 0:
+            # Cannot determine RAM; keep roughly one model warm rather than
+            # allow unbounded growth.
+            return 8 * (1024 ** 3)
+        return int(total * _CPU_CACHE_RAM_FRACTION)
+
+    def _release_cpu_cached(self, model_key: str) -> Optional[_CachedModel]:
+        """Remove one entry from the CPU cache and update the byte tally.
+
+        Returns the removed entry, or None when the key was not cached.
+        """
+        cached = self._cpu_cache.pop(model_key, None)
+        if cached is not None:
+            self._cpu_cache_bytes = max(
+                self._cpu_cache_bytes - cached.cpu_footprint_bytes, 0)
+            cached.cpu_footprint_bytes = 0
+        return cached
+
+    def _enforce_cpu_cache_limits(self) -> None:
+        """Drop warm models until the cache fits its count and byte limits."""
+        while self._cpu_cache and (
+            len(self._cpu_cache) > self._max_cpu_cached_models
+            or self._cpu_cache_bytes > self._cpu_cache_budget_bytes
+        ):
+            cpu_key = next(iter(self._cpu_cache))
+            cpu_model = self._release_cpu_cached(cpu_key)
+            logger.info(
+                "Dropping CPU-cached model %s (cache=%.1f GB, budget=%.1f GB)",
+                cpu_model.model_path.name,
+                self._cpu_cache_bytes / (1024 ** 3),
+                self._cpu_cache_budget_bytes / (1024 ** 3),
+            )
             if cpu_model.pipeline is not None:
                 del cpu_model.pipeline
 
@@ -1519,7 +1671,7 @@ class PyTorchBackend(BaseBackend):
         if model_key not in self._cpu_cache:
             return False
 
-        cached = self._cpu_cache.pop(model_key)
+        cached = self._release_cpu_cached(model_key)
         logger.info("Reloading CPU-cached model to GPU: %s", cached.model_path.name)
         try:
             cached.pipeline = cached.pipeline.to(self._device)
@@ -1586,6 +1738,31 @@ class PyTorchBackend(BaseBackend):
             total = sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
             return int(total * 1.3)
         return 0
+
+    def _estimate_cpu_footprint(self, cached: _CachedModel) -> int:
+        """Estimate the RAM footprint of an offloaded pipeline in bytes.
+
+        Sums the parameter and buffer sizes actually held by the pipeline.
+        Unlike the VRAM estimate this needs no headroom for activations:
+        an offloaded model is parked, not generating.
+        """
+        pipeline = cached.pipeline
+        if pipeline is None:
+            return 0
+        try:
+            total = 0
+            for module in pipeline.modules():
+                for param in module.parameters(recurse=False):
+                    total += param.numel() * param.element_size()
+                for buf in module.buffers(recurse=False):
+                    total += buf.numel() * buf.element_size()
+            if total > 0:
+                return total
+        except Exception:
+            pass
+        # Fall back to the on-disk size if the pipeline has no introspectable
+        # modules (custom or partially-constructed pipelines).
+        return self._estimate_model_vram(cached.model_path, torch.float16)
 
     async def _cleanup_after_generation(self, model_evicted: bool = False) -> None:
         """GPU memory cleanup that only runs when a model was evicted or unloaded.
@@ -1667,10 +1844,23 @@ class PyTorchBackend(BaseBackend):
                 logger.debug("Model already cached by concurrent request: %s", model_key)
                 return
 
+            # Estimate what the requested model needs, then make room for it.
+            # The requested model is protected throughout: a request is
+            # waiting on it, so other cached models are the ones released.
+            dtype = torch.float16
+            if self.force_bfloat16:
+                dtype = torch.bfloat16
+            elif self.force_float32 or self._device == "cpu":
+                dtype = torch.float32
+            elif self._device == "mps":
+                dtype = torch.float32
+            estimated_vram = self._estimate_model_vram(model_path, dtype)
+            self._make_room_for(model_key, estimated_vram)
+
             # Check CPU cache — a previously evicted model may be warm in RAM
             if model_key in self._cpu_cache:
                 logger.info("Model found in CPU cache, reloading to GPU: %s", model_key)
-                cached_cpu = self._cpu_cache.pop(model_key)
+                cached_cpu = self._release_cpu_cached(model_key)
                 try:
                     cached_cpu.pipeline = cached_cpu.pipeline.to(self._device)
                     cached_cpu.vram_footprint_bytes = self._estimate_vram_footprint(cached_cpu.pipeline)
@@ -1689,51 +1879,13 @@ class PyTorchBackend(BaseBackend):
                 except Exception as e:
                     logger.warning("CPU->GPU reload failed for %s: %s. Loading from disk.",
                                    model_path.name, e)
-                    self._cpu_cache.pop(model_key, None)
                     if cached_cpu.pipeline is not None:
                         del cached_cpu.pipeline
 
             logger.info("Loading model: cache_size=%d, max=%d, requested=%s",
                         len(self._model_cache), self._max_cached_models, model_key)
-
-            # Estimate VRAM needed for the new model
-            dtype = torch.float16
-            if self.force_bfloat16:
-                dtype = torch.bfloat16
-            elif self.force_float32 or self._device == "cpu":
-                dtype = torch.float32
-            elif self._device == "mps":
-                dtype = torch.float32
-            estimated_vram = self._estimate_model_vram(model_path, dtype)
             logger.info("Estimated VRAM for %s: %.1f GB", model_path.name,
                         estimated_vram / (1024**3))
-
-            # Adaptive eviction: evict LRU models until the new model fits
-            # or we hit the max_cached_models limit.
-            while len(self._model_cache) >= self._max_cached_models:
-                logger.info("Cache full (%d/%d), evicting LRU model",
-                            len(self._model_cache), self._max_cached_models)
-                self._evict_lru(1, move_to_cpu=True)
-
-            # VRAM-based eviction: evict more if free VRAM is below threshold
-            free_vram = self._get_free_vram_bytes()
-            if free_vram is not None and self._vram_evict_threshold_gb > 0:
-                threshold_bytes = int(self._vram_evict_threshold_gb * (1024**3))
-                # Evict if even after freeing everything we wouldn't have
-                # enough room for the new model + threshold margin.
-                while free_vram is not None and (
-                    free_vram < threshold_bytes
-                    or (free_vram < estimated_vram + threshold_bytes
-                        and len(self._model_cache) > 0)
-                ) and len(self._model_cache) > 0:
-                    logger.info("VRAM insufficient (free=%.1f GB, need=%.1f GB), "
-                                "evicting LRU model",
-                                free_vram / (1024**3),
-                                (estimated_vram + threshold_bytes) / (1024**3))
-                    evicted = self._evict_lru(1, move_to_cpu=True)
-                    if evicted == 0:
-                        break
-                    free_vram = self._get_free_vram_bytes()
 
             # Load model in thread pool
             loop = asyncio.get_running_loop()
@@ -2238,6 +2390,7 @@ class PyTorchBackend(BaseBackend):
             if cached.pipeline is not None:
                 del cached.pipeline
         self._cpu_cache.clear()
+        self._cpu_cache_bytes = 0
 
         # Reset active model state
         self._pipeline = None
@@ -2304,7 +2457,7 @@ class PyTorchBackend(BaseBackend):
                     cached.compel = None
                 del cached.pipeline
             if evicted_from_cpu:
-                cached = self._cpu_cache.pop(target_key)
+                cached = self._release_cpu_cached(target_key)
                 if cached.compel is not None:
                     del cached.compel
                     cached.compel = None

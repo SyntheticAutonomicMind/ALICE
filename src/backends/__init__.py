@@ -17,6 +17,50 @@ from .base import BaseBackend
 logger = logging.getLogger(__name__)
 
 
+def _gfx_target_from_kfd(root: Optional[Path] = None) -> Optional[str]:
+    """Read the gfx target the kernel actually assigned, via KFD topology.
+
+    KFD reports gfx_target_version as major*10000 + minor*100 + stepping, so
+    110003 is gfx1103.  This is authoritative: it comes from the driver rather
+    than from a table of PCI device IDs, so newly released parts resolve
+    correctly without a code change.
+
+    Args:
+        root: KFD topology directory. Defaults to the sysfs location.
+
+    Returns None when KFD is unavailable (no amdgpu kfd node, or a container
+    that does not mount /sys/class/kfd).
+    """
+    if root is None:
+        root = Path("/sys/class/kfd/kfd/topology/nodes")
+    try:
+        nodes = sorted(root.glob("*"))
+    except OSError:
+        return None
+
+    for node in nodes:
+        try:
+            props = (node / "properties").read_text()
+        except OSError:
+            continue
+        # GPU nodes declare SIMDs; CPU nodes declare cpu_cores_count instead.
+        simd = target = None
+        for line in props.splitlines():
+            key, _, value = line.strip().partition(" ")
+            if key == "simd_count":
+                simd = value
+            elif key == "gfx_target_version":
+                target = value
+        try:
+            if not target or int(simd or 0) == 0 or int(target) == 0:
+                continue
+            version = int(target)
+            return "gfx%d%d%d" % (version // 10000, (version // 100) % 100, version % 10)
+        except ValueError:
+            continue
+    return None
+
+
 def detect_amd_gpu() -> Optional[Dict[str, Any]]:
     """
     Detect AMD GPU model and generation using lspci and sysfs.
@@ -97,6 +141,8 @@ def detect_amd_gpu() -> Optional[Dict[str, Any]]:
                     "0x7489": "gfx1100",
                     "0x748a": "gfx1101",  # Navi 32
                     "0x748b": "gfx1102",  # Navi 33 (Phoenix Point)
+                    "0x15bf": "gfx1103",  # Phoenix1 APU (780M, 760M, 740M)
+                    "0x1681": "gfx1103",  # Phoenix2 APU (680M, 660M)
                     "0x1586": "gfx1151",  # Strix Halo (8050S, 8060S)
                     "0x15b8": "gfx1151",  # Strix Halo variant
                     "0x15bc": "gfx1200",  # RDNA 4 (Navi 44)
@@ -106,11 +152,29 @@ def detect_amd_gpu() -> Optional[Dict[str, Any]]:
 
                 # Determine if APU (integrated graphics)
                 # 0x1586 = Strix Halo (7840U, 8050S, 8060S) — it's an APU
-                _APU_DEV_IDS = {"0x1586", "0x15b8"}
+                _APU_DEV_IDS = {
+                    "0x1586", "0x15b8",   # Strix Halo / Phoenix Point
+                    "0x15bf", "0x1681",   # Phoenix1 / Phoenix2
+                }
                 is_apu = dev_id.lower() in _APU_DEV_IDS
                 break
     except Exception:
         pass
+
+    # The device table can lag behind newly released parts.  When it does,
+    # ask the kernel which gfx target it bound to the GPU instead of
+    # reporting gfx_unknown: the KFD value comes from the driver, so it is
+    # correct for silicon that postdates this file.
+    if generation in (None, "gfx_unknown"):
+        kfd_generation = _gfx_target_from_kfd()
+        if kfd_generation:
+            logger.debug("Using gfx target %s from KFD topology", kfd_generation)
+            generation = kfd_generation
+
+    # gfx1103 ships only as a Phoenix APU, so a resolved target of that name
+    # implies the GPU maps system RAM even when the device ID is unrecognized.
+    if generation == "gfx1103":
+        is_apu = True
 
     # Fall back to lspci-derived name if we have one but no generation
     if generation is None and gpu_name:
