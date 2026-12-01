@@ -39,11 +39,46 @@ SESSION_INACTIVITY_TIMEOUT_SECONDS = DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECONDS
 
 
 def set_session_timeout(timeout_seconds: int) -> None:
-    """Set the session timeout values (called from main on startup)."""
+    """Set the session timeout values.
+
+    Called on startup from ``config.server.session_timeout_seconds`` and again
+    whenever an admin changes the setting at runtime.  Values below the
+    one-minute floor are ignored so a malformed config cannot put the service
+    into an immediate-logout loop.
+
+    Args:
+        timeout_seconds: New timeout, in seconds, applied to both the absolute
+            and the inactivity window.
+    """
     global SESSION_TIMEOUT_SECONDS, SESSION_INACTIVITY_TIMEOUT_SECONDS
+    if timeout_seconds < 60:
+        logger.warning(
+            "Ignoring session timeout of %s seconds (minimum is 60); keeping %d",
+            timeout_seconds,
+            SESSION_TIMEOUT_SECONDS,
+        )
+        return
     SESSION_TIMEOUT_SECONDS = timeout_seconds
     SESSION_INACTIVITY_TIMEOUT_SECONDS = timeout_seconds
     logger.info("Session timeout set to %d seconds", timeout_seconds)
+
+
+def get_session_timeout() -> int:
+    """Return the absolute session timeout in seconds.
+
+    Read at request time rather than imported by value, so a runtime change is
+    visible to every caller instead of freezing at the startup default.
+    """
+    return SESSION_TIMEOUT_SECONDS
+
+
+def get_inactivity_timeout() -> int:
+    """Return the inactivity timeout in seconds.
+
+    Read at request time rather than imported by value; see
+    :func:`get_session_timeout`.
+    """
+    return SESSION_INACTIVITY_TIMEOUT_SECONDS
 
 
 class AccessLevel(str, Enum):
@@ -102,14 +137,23 @@ class APIKey:
 
 @dataclass
 class Session:
-    """User session record."""
+    """User session record.
+
+    Expiry is derived from ``last_accessed`` plus the timeout currently in
+    force, not from the stored ``expires_at`` snapshot.  That way an admin
+    raising or lowering the timeout takes effect on sessions that already
+    exist instead of only on sessions created afterwards.
+    """
     id: str
     token: str
     api_key_id: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     last_accessed: float = field(default_factory=time.time)
-    expires_at: float = field(default_factory=lambda: time.time() + SESSION_TIMEOUT_SECONDS)  # 15 minutes
+    expires_at: float = field(default_factory=lambda: time.time() + SESSION_TIMEOUT_SECONDS)
     metadata: Dict = field(default_factory=dict)
+    # Fixed lifetime for sessions created with an explicit duration.  None
+    # means "follow config.server.session_timeout_seconds".
+    timeout_seconds: Optional[float] = None
     
     def to_dict(self) -> Dict:
         return asdict(self)
@@ -118,29 +162,33 @@ class Session:
     def from_dict(cls, data: Dict) -> "Session":
         return cls(**data)
     
+    def effective_timeout(self) -> float:
+        """Return the timeout governing this session, in seconds."""
+        if self.timeout_seconds is not None:
+            return self.timeout_seconds
+        return SESSION_TIMEOUT_SECONDS
+    
+    def deadline(self) -> float:
+        """Return the absolute expiry timestamp under the current timeout."""
+        return self.last_accessed + self.effective_timeout()
+    
     def is_expired(self) -> bool:
-        """Check if session is expired (absolute timeout or inactivity)."""
+        """Check if the session has expired.
+
+        Both the absolute and the inactivity window slide from the most recent
+        access, so a single comparison covers them.
+        """
         now = time.time()
-        # Check absolute expiry time
-        if now > self.expires_at:
-            return True
-        # Check inactivity timeout (15 minutes since last access)
-        if now - self.last_accessed > SESSION_INACTIVITY_TIMEOUT_SECONDS:
-            return True
-        return False
+        return now - self.last_accessed > self.effective_timeout()
     
     def refresh(self) -> None:
         """Refresh the session (update last_accessed and extend expiry)."""
         self.last_accessed = time.time()
-        self.expires_at = self.last_accessed + SESSION_TIMEOUT_SECONDS
+        self.expires_at = self.deadline()
     
     def time_remaining(self) -> float:
         """Get seconds remaining until session expires."""
-        now = time.time()
-        time_since_access = now - self.last_accessed
-        inactivity_remaining = SESSION_INACTIVITY_TIMEOUT_SECONDS - time_since_access
-        absolute_remaining = self.expires_at - now
-        return max(0, min(inactivity_remaining, absolute_remaining))
+        return max(0.0, self.deadline() - time.time())
 
 
 @dataclass
@@ -458,7 +506,9 @@ class AuthManager:
         
         Args:
             api_key_id: Associated API key ID (optional)
-            duration_seconds: Session duration in seconds (default: 15 minutes)
+            duration_seconds: Fixed session lifetime in seconds.  When omitted
+                the session follows ``config.server.session_timeout_seconds``
+                and tracks later changes to it.
             metadata: Optional session metadata
             
         Returns:
@@ -468,17 +518,18 @@ class AuthManager:
             session_id = str(uuid.uuid4())[:12]
             token = secrets.token_urlsafe(32)
             
-            # Use provided duration or default 15 minutes
-            actual_duration = duration_seconds if duration_seconds is not None else SESSION_TIMEOUT_SECONDS
+            actual_duration = duration_seconds if duration_seconds is not None else get_session_timeout()
+            now = time.time()
             
             session = Session(
                 id=session_id,
                 token=token,
                 api_key_id=api_key_id,
-                created_at=time.time(),
-                last_accessed=time.time(),
-                expires_at=time.time() + actual_duration,
+                created_at=now,
+                last_accessed=now,
+                expires_at=now + actual_duration,
                 metadata=metadata or {},
+                timeout_seconds=duration_seconds,
             )
             
             self._sessions[session_id] = session
@@ -507,7 +558,12 @@ class AuthManager:
     def list_sessions(self) -> List[Session]:
         """List all active sessions."""
         self._cleanup_sessions()
-        return [s for s in self._sessions.values() if not s.is_expired()]
+        active = [s for s in self._sessions.values() if not s.is_expired()]
+        for session in active:
+            # Report the deadline under the timeout currently in force rather
+            # than a snapshot written when the session was created.
+            session.expires_at = session.deadline()
+        return active
     
     def delete_session(self, session_id: str) -> bool:
         """Delete a session."""

@@ -8,13 +8,14 @@ Handles loading and managing service configuration from YAML files.
 """
 
 import logging
+import logging.handlers
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Any, Dict, List, Optional, get_args
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +95,16 @@ class StorageConfig(BaseModel):
     images_directory: Path = Field(default=Path("./images"), description="Generated images directory")
     gallery_file: Path = Field(default=Path("./data/gallery.json"), description="Gallery metadata storage file")
     auth_directory: Path = Field(default=Path("./data/auth"), description="Authentication data directory")
-    max_storage_gb: int = Field(default=100, ge=1, description="Maximum storage in GB")
-    retention_days: int = Field(default=7, ge=1, description="Image retention period in days")
+    max_storage_gb: int = Field(
+        default=100,
+        ge=1,
+        description="DEPRECATED and not enforced. Nothing prunes the gallery by size yet.",
+    )
+    retention_days: int = Field(
+        default=7,
+        ge=1,
+        description="DEPRECATED and not enforced. Expiry comes from public_image_expiration_hours.",
+    )
     public_image_expiration_hours: int = Field(default=168, ge=1, description="Default expiration for public images (hours)")
     gallery_page_size: int = Field(default=100, ge=0, description="Number of images to display per page in gallery (use 0 for all)")
     audio_directory: Path = Field(default=Path("./audio"), description="Generated audio files directory")
@@ -105,8 +114,8 @@ class LoggingConfig(BaseModel):
     """Logging configuration."""
     level: str = Field(default="WARNING", description="Log level (WARNING, INFO, DEBUG)")
     file: Optional[Path] = Field(default=None, description="Log file path (null = console only)")
-    max_size_mb: int = Field(default=100, description="Max log file size in MB")
-    backup_count: int = Field(default=5, description="Number of backup log files")
+    max_size_mb: int = Field(default=100, ge=1, le=10240, description="Max log file size in MB")
+    backup_count: int = Field(default=5, ge=0, le=100, description="Number of backup log files")
 
 
 class ModelCacheConfig(BaseModel):
@@ -151,44 +160,198 @@ class Config(BaseModel):
     audio: AudioConfig = Field(default_factory=AudioConfig)
 
 
+_SECTION_MODELS: Dict[str, type[BaseModel]] = {
+    "server": ServerConfig,
+    "models": ModelsConfig,
+    "generation": GenerationConfig,
+    "storage": StorageConfig,
+    "logging": LoggingConfig,
+    "model_cache": ModelCacheConfig,
+    "audio": AudioConfig,
+}
+
+# Problems hit while loading the config file.  load_config() runs at import
+# time, before setup_logging() has attached a handler, so anything logged here
+# would be discarded.  Record instead, and let main.py emit the list once
+# logging is configured.
+_LOAD_PROBLEMS: List[str] = []
+
+# Path the running configuration was loaded from.  The admin endpoints edit
+# this exact file so a saved change lands where the loader reads it, instead
+# of a different candidate path found by a second search order.
+_CONFIG_PATH: Optional[Path] = None
+
+
+def get_config_path() -> Optional[Path]:
+    """Return the config file the running service loaded, if any.
+
+    Falls back to the loader's own resolution rule (``ALICE_CONFIG`` or
+    ``./config.yaml``) when the config was never loaded from disk.
+    """
+    if _CONFIG_PATH is not None:
+        return _CONFIG_PATH
+    env_path = os.environ.get("ALICE_CONFIG")
+    candidate = Path(env_path) if env_path else Path("./config.yaml")
+    return candidate if candidate.exists() else None
+
+
+def get_load_problems() -> List[str]:
+    """Return problems recorded while loading the configuration file."""
+    return list(_LOAD_PROBLEMS)
+
+
+def _record_problem(message: str) -> None:
+    """Record a config load problem for later reporting.
+
+    Deliberately does not log: no handler exists yet, and logging now would
+    duplicate the message when main.py reports the list.
+    """
+    _LOAD_PROBLEMS.append(message)
+
+
+class ConfigUpdateError(ValueError):
+    """Raised when a settings update names an unknown key or holds a bad value."""
+
+
+def validate_setting(section: str, setting: str, value: Any) -> Any:
+    """Validate one settings value and return it coerced to the declared type.
+
+    Uses the same Pydantic model the loader uses, so a value accepted here
+    behaves identically after a restart.
+
+    Args:
+        section: Config section name, e.g. ``generation``.
+        setting: Field name within the section, e.g. ``max_concurrent``.
+        value: Raw value, typically from a JSON request body.
+
+    Returns:
+        The coerced value.
+
+    Raises:
+        ConfigUpdateError: If the section or setting is unknown, or the value
+            violates the field's type or constraints.
+    """
+    model = _SECTION_MODELS.get(section)
+    if model is None:
+        raise ConfigUpdateError(
+            f"unknown config section '{section}'"
+        )
+    field = model.model_fields.get(setting)
+    if field is None:
+        raise ConfigUpdateError(
+            f"unknown setting '{section}.{setting}'"
+        )
+    # HTML form controls submit "" for "unset".  Map it to None on optional
+    # fields so an empty input clears the value instead of storing a blank
+    # string that the loader would then coerce into the wrong type.
+    if value == "" and type(None) in get_args(field.annotation):
+        value = None
+    if field.metadata:
+        adapter = TypeAdapter(Annotated[field.annotation, *field.metadata])
+    else:
+        adapter = TypeAdapter(field.annotation)
+    try:
+        return adapter.validate_python(value)
+    except ValidationError as exc:
+        details = "; ".join(err["msg"] for err in exc.errors())
+        raise ConfigUpdateError(f"{section}.{setting}: {details}") from exc
+
+
+def _parse_section(name: str, raw: Any) -> BaseModel:
+    """Build one config section, falling back per-field on invalid values.
+
+    A single bad value must not discard the rest of the file, which is what
+    happened before: one validation error replaced the whole config with
+    defaults, silently dropping the API key, paths and auth settings.
+
+    Args:
+        name: Section name.
+        raw: Raw value from the YAML document.
+
+    Returns:
+        A populated section model.
+    """
+    model = _SECTION_MODELS[name]
+    if raw is None:
+        return model()
+    if not isinstance(raw, dict):
+        _record_problem(
+            f"config section '{name}' is not a mapping (got {type(raw).__name__}); using defaults"
+        )
+        return model()
+    try:
+        return model(**raw)
+    except ValidationError as exc:
+        invalid = {
+            str(err["loc"][0])
+            for err in exc.errors()
+            if err.get("loc")
+        }
+        cleaned = {k: v for k, v in raw.items() if k not in invalid}
+        try:
+            section = model(**cleaned)
+        except ValidationError as fatal:
+            _record_problem(
+                f"config section '{name}' could not be parsed ({fatal}); using defaults"
+            )
+            return model()
+        for key in sorted(invalid):
+            _record_problem(
+                f"config value {name}.{key} = {raw[key]!r} is invalid; using the default"
+            )
+        return section
+
+
 def load_config(path: Optional[str] = None) -> Config:
     """
     Load configuration from YAML file.
-    
+
+    Each section is validated independently, so an invalid value in one
+    section costs only that field rather than the entire configuration.
+
     Args:
         path: Path to config file. If None, uses ALICE_CONFIG env var
               or defaults to ./config.yaml
-    
+
     Returns:
         Config object with loaded settings
     """
+    _LOAD_PROBLEMS.clear()
+    global _CONFIG_PATH
+
     if path is None:
         path = os.environ.get("ALICE_CONFIG", "./config.yaml")
-    
+
     config_path = Path(path)
-    
-    if config_path.exists():
-        logger.info("Loading configuration from: %s", config_path)
-        try:
-            with open(config_path) as f:
-                data = yaml.safe_load(f) or {}
-            
-            # Convert nested dicts to config objects
-            return Config(
-                server=ServerConfig(**data.get("server", {})),
-                models=ModelsConfig(**data.get("models", {})),
-                generation=GenerationConfig(**data.get("generation", {})),
-                storage=StorageConfig(**data.get("storage", {})),
-                logging=LoggingConfig(**data.get("logging", {})),
-                model_cache=ModelCacheConfig(**data.get("model_cache", {})),
-                audio=AudioConfig(**data.get("audio", {}))
-            )
-        except Exception as e:
-            logger.warning("Failed to load config file: %s. Using defaults.", e)
-            return Config()
-    else:
+    _CONFIG_PATH = config_path
+
+    if not config_path.exists():
         logger.info("Config file not found at %s. Using defaults.", config_path)
         return Config()
+
+    logger.info("Loading configuration from: %s", config_path)
+    try:
+        with open(config_path) as f:
+            data = yaml.safe_load(f) or {}
+    except Exception as exc:
+        _record_problem(
+            f"could not read config file {config_path}: {exc}; using defaults"
+        )
+        return Config()
+
+    if not isinstance(data, dict):
+        _record_problem(
+            f"config file {config_path} does not contain a mapping; using defaults"
+        )
+        return Config()
+
+    for name in data:
+        if name not in _SECTION_MODELS:
+            _record_problem(f"config file contains unknown section '{name}'; ignoring it")
+
+    return Config(
+        **{name: _parse_section(name, data.get(name)) for name in _SECTION_MODELS}
+    )
 
 
 def _stdout_is_file(path: Path) -> bool:
@@ -246,7 +409,13 @@ def setup_logging(config: LoggingConfig) -> None:
                 # duplicate every record.
                 pass
             else:
-                handlers.append(logging.FileHandler(config.file))
+                handlers.append(
+                    logging.handlers.RotatingFileHandler(
+                        config.file,
+                        maxBytes=config.max_size_mb * 1024 * 1024,
+                        backupCount=config.backup_count,
+                    )
+                )
         except Exception as e:
             # If file logging fails, continue with console-only logging
             print(f"Warning: Could not setup file logging: {e}", file=sys.stderr)
@@ -257,13 +426,27 @@ def setup_logging(config: LoggingConfig) -> None:
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         handlers=handlers
     )
-    
+
+    # basicConfig() is a no-op once the root logger has handlers, which is the
+    # case by the time an admin changes logging.level at runtime.  Apply the
+    # level explicitly so the change actually takes effect.
+    root = logging.getLogger()
+    root.setLevel(level)
+    for handler in root.handlers:
+        handler.setLevel(level)
+
     # Set level for uvicorn loggers
     logging.getLogger("uvicorn").setLevel(level)
     logging.getLogger("uvicorn.access").setLevel(level)
     
     if config.file:
-        logger.info("Logging configured: level=%s, file=%s", config.level, config.file)
+        logger.info(
+            "Logging configured: level=%s, file=%s, rotate at %dMB keeping %d backups",
+            config.level,
+            config.file,
+            config.max_size_mb,
+            config.backup_count,
+        )
     else:
         logger.info("Logging configured: level=%s (console only)", config.level)
 
