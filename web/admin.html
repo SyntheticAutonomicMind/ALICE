@@ -624,7 +624,7 @@
                                 <small style="color: var(--text-muted); font-size: 0.75rem;">Max seconds for image generation (default: 300). Increase for complex prompts or large images.</small>
                             </div>
                             <div class="form-group">
-                                <label for="setting-gen-max-concurrent">Max Concurrent <span style="color: var(--success); font-size: 0.75rem;">[Live]</span></label>
+                                <label for="setting-gen-max-concurrent">Max Concurrent <span style="color: var(--text-secondary); font-size: 0.75rem;">[Restart]</span></label>
                                 <input type="number" id="setting-gen-max-concurrent" data-key="generation.max_concurrent" min="1" max="10">
                             </div>
                             <div class="form-group">
@@ -875,12 +875,9 @@
                                 <input type="text" id="setting-storage-dir" data-key="storage.images_directory">
                             </div>
                             <div class="form-group">
-                                <label for="setting-storage-max">Max Storage (GB)</label>
-                                <input type="number" id="setting-storage-max" data-key="storage.max_storage_gb" min="1">
-                            </div>
-                            <div class="form-group">
-                                <label for="setting-storage-retention">Retention (days)</label>
-                                <input type="number" id="setting-storage-retention" data-key="storage.retention_days" min="1">
+                                <label for="setting-storage-public-expiration">Public Expiration (hours)</label>
+                                <input type="number" id="setting-storage-public-expiration" data-key="storage.public_image_expiration_hours" min="1" placeholder="168">
+                                <small style="color: var(--text-secondary); font-size: 0.85rem;">Default lifetime for images and audio marked public (168 = 7 days)</small>
                             </div>
                             <div class="form-group">
                                 <label for="setting-gallery-page-size">Gallery Page Size</label>
@@ -1002,7 +999,7 @@
                                 <small style="color: var(--text-muted); font-size: 0.75rem;">Stable Audio only; MiniMax ignores</small>
                             </div>
                             <div class="form-group">
-                                <label for="setting-audio-max-concurrent">Max Concurrent <span style="color: var(--success); font-size: 0.75rem;">[Live]</span></label>
+                                <label for="setting-audio-max-concurrent">Max Concurrent <span style="color: var(--text-secondary); font-size: 0.75rem;">[Restart]</span></label>
                                 <input type="number" id="setting-audio-max-concurrent" data-key="audio.max_concurrent" min="1" max="8">
                             </div>
                             <div class="form-group">
@@ -1574,7 +1571,7 @@
                     document.getElementById('setting-server-host').value = config.server.host || '';
                     document.getElementById('setting-server-port').value = config.server.port || 8080;
                     document.getElementById('setting-server-require-auth').value = config.server.require_auth ? 'true' : 'false';
-                    document.getElementById('setting-server-registration').value = config.server.registrationMode || 'disabled';
+                    document.getElementById('setting-server-registration').value = config.server.registration_mode || 'disabled';
                     document.getElementById('setting-server-session-timeout').value = config.server.session_timeout_seconds || 900;
                     document.getElementById('setting-server-block-nsfw').value = config.server.block_nsfw !== undefined ? (config.server.block_nsfw ? 'true' : 'false') : 'true';
                     
@@ -1636,8 +1633,7 @@
                     
                     // Storage settings
                     document.getElementById('setting-storage-dir').value = config.storage.images_directory || '';
-                    document.getElementById('setting-storage-max').value = config.storage.max_storage_gb || 100;
-                    document.getElementById('setting-storage-retention').value = config.storage.retention_days || 7;
+                    document.getElementById('setting-storage-public-expiration').value = config.storage.public_image_expiration_hours ?? 168;
                     document.getElementById('setting-gallery-page-size').value = config.storage.gallery_page_size ?? 100;
                     
                     // Logging settings

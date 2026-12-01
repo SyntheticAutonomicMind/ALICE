@@ -30,12 +30,19 @@ os.environ.setdefault("OMP_NUM_THREADS", str(num_cpus))
 os.environ.setdefault("MKL_NUM_THREADS", str(num_cpus))
 os.environ.setdefault("OPENBLAS_NUM_THREADS", str(num_cpus))
 
-from .config import config, setup_logging
+from .config import (
+    ConfigUpdateError,
+    config,
+    get_config_path,
+    get_load_problems,
+    setup_logging,
+    validate_setting,
+)
 from .model_registry import ModelRegistry, AudioModelEntry, get_model_type_description
 from .generator import GeneratorService
 from .downloader import DownloadManager
 from .model_cache import ModelCacheService
-from .auth import AuthManager, SESSION_TIMEOUT_SECONDS, SESSION_INACTIVITY_TIMEOUT_SECONDS, set_session_timeout
+from .auth import AuthManager, get_inactivity_timeout, get_session_timeout, set_session_timeout
 from .gallery import GalleryManager, ImageRecord, AudioRecord
 from .cancellation import get_cancellation_registry, CancellationError
 from .updater import init_update_manager, shutdown_update_manager, get_update_manager
@@ -97,6 +104,11 @@ from .schemas import (
 setup_logging(config.logging)
 logger = logging.getLogger(__name__)
 
+# Config problems are collected during import, before logging exists.  Report
+# them now so a reset or fallback is visible instead of silent.
+for _problem in get_load_problems():
+    logger.error("Config: %s", _problem)
+
 # NOTE: PyTorch threading configuration removed - moved to PyTorchBackend
 # Importing torch at module level causes hangs on some AMD GPUs (gfx90c)
 # The PyTorch backend handles this configuration internally now.
@@ -116,6 +128,36 @@ audio_backend: Optional[AudioBackend] = None
 _startup_time: Optional[float] = None
 _background_tasks: set[asyncio.Task] = set()
 
+
+def _build_audio_backend() -> Optional[AudioBackend]:
+    """Create the audio backend if config enables it and the deps import.
+
+    Called at startup and again on demand, so flipping ``audio.enabled`` at
+    runtime takes effect without a restart.
+    """
+    global audio_backend
+    if audio_backend is not None:
+        return audio_backend
+    if not config.audio.enabled or not AudioBackend.is_available():
+        return None
+
+    backend = AudioBackend(
+        config=config,
+        output_dir=config.storage.audio_directory,
+        max_concurrent=config.audio.max_concurrent,
+    )
+
+    # Let the image generator evict audio when it needs the GPU.
+    async def _evict_audio_for_image() -> None:
+        if audio_backend is not None:
+            await audio_backend.unload()
+
+    register_audio_eviction_callback(_evict_audio_for_image)
+    audio_backend = backend
+    logger.info("Audio backend initialised (output: %s)", config.storage.audio_directory)
+    return backend
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan handler for startup and shutdown."""
@@ -131,6 +173,19 @@ async def lifespan(app: FastAPI):
             "Model caching is controlled by max_cached_models and vram_evict_threshold_gb.",
             config.models.auto_unload_timeout,
         )
+
+    # Warn about storage settings that have no implementation behind them
+    for name, value, default, note in (
+        ("max_storage_gb", config.storage.max_storage_gb, 100,
+         "nothing prunes the gallery by size"),
+        ("retention_days", config.storage.retention_days, 7,
+         "expiry comes from storage.public_image_expiration_hours"),
+    ):
+        if value != default:
+            logger.warning(
+                "storage.%s is set to %s but is DEPRECATED and ignored: %s.",
+                name, value, note,
+            )
 
     # Log AMD GPU recommendations before initializing backends
     # (uses lspci/sysfs, no torch import needed)
@@ -234,28 +289,13 @@ async def lifespan(app: FastAPI):
     # Audio backend (Stable Audio Open 1.0 etc.).  Only constructed when
     # enabled in config and the dependencies import cleanly.  Otherwise
     # we leave `audio_backend = None` and the routes return 503.
-    if config.audio.enabled:
-        if AudioBackend.is_available():
-            audio_backend = AudioBackend(
-                config=config,
-                output_dir=config.storage.audio_directory,
-                max_concurrent=config.audio.max_concurrent,
-            )
-            # Let the image generator evict us when it needs the GPU.
-            async def _evict_audio_for_image() -> None:
-                if audio_backend is not None:
-                    await audio_backend.unload()
-            register_audio_eviction_callback(_evict_audio_for_image)
-            logger.info("Audio backend initialised (output: %s)", config.storage.audio_directory)
-        else:
-            audio_backend = None
-            logger.warning(
-                "Audio generation requested but stable-audio-tools/torchaudio "
-                "are not importable. Install dependencies and restart."
-            )
-    else:
-        audio_backend = None
+    if not config.audio.enabled:
         logger.info("Audio generation disabled in config (audio.enabled=false)")
+    elif _build_audio_backend() is None:
+        logger.warning(
+            "Audio generation requested but stable-audio-tools/torchaudio "
+            "are not importable. Install dependencies and restart."
+        )
     
     # Start download manager
     await download_manager.start()
@@ -1569,6 +1609,29 @@ async def chat_completions(
                 if model.name == model_name:
                     model_info = model
                     break
+
+        # Fall back to models.default_model when the requested model is not in
+        # the registry.  OpenAI clients send their own model name, and the
+        # setting exists so an operator can point them somewhere sensible.
+        if not model_info and config.models.default_model:
+            fallback = model_registry.get_model(config.models.default_model)
+            if fallback is None:
+                fallback_name = (
+                    config.models.default_model.split("/")[-1]
+                    if "/" in config.models.default_model
+                    else config.models.default_model
+                )
+                for model in model_registry.list_models():
+                    if model.name == fallback_name:
+                        fallback = model
+                        break
+            if fallback is not None:
+                logger.warning(
+                    "Model %r not found; using models.default_model %r",
+                    request.model,
+                    fallback.id,
+                )
+                model_info = fallback
         
         if not model_info:
             available_models = [m.id for m in model_registry.list_models()]
@@ -2979,8 +3042,8 @@ async def get_my_user_info(
             "authenticated": False,
             "access_level": "anonymous",
             "is_admin": False,
-            "session_timeout_seconds": SESSION_TIMEOUT_SECONDS,
-            "inactivity_timeout_seconds": SESSION_INACTIVITY_TIMEOUT_SECONDS,
+            "session_timeout_seconds": get_session_timeout(),
+            "inactivity_timeout_seconds": get_inactivity_timeout(),
         }
     
     # Check against registered keys
@@ -2992,16 +3055,16 @@ async def get_my_user_info(
             "is_admin": key_record.is_admin,
             "key_id": key_record.id,
             "name": key_record.name,
-            "session_timeout_seconds": SESSION_TIMEOUT_SECONDS,
-            "inactivity_timeout_seconds": SESSION_INACTIVITY_TIMEOUT_SECONDS,
+            "session_timeout_seconds": get_session_timeout(),
+            "inactivity_timeout_seconds": get_inactivity_timeout(),
         }
     
     return {
         "authenticated": False,
         "access_level": "anonymous",
         "is_admin": False,
-        "session_timeout_seconds": SESSION_TIMEOUT_SECONDS,
-        "inactivity_timeout_seconds": SESSION_INACTIVITY_TIMEOUT_SECONDS,
+        "session_timeout_seconds": get_session_timeout(),
+        "inactivity_timeout_seconds": get_inactivity_timeout(),
     }
 
 
@@ -3341,24 +3404,10 @@ async def get_config(admin: bool = Depends(verify_admin_key)):
     Returns the saved config as a dictionary (passwords/keys redacted).
     This ensures changes are visible immediately after saving, even before restart.
     """
-    # Find config file path - check ALICE_CONFIG env var first, then known paths
-    env_config = os.environ.get("ALICE_CONFIG")
-    
-    config_paths = [
-        Path(env_config) if env_config else None,
-        Path.home() / ".config" / "alice" / "config.yaml",
-        Path.home() / ".config" / "ALICE" / "config.yaml",  # Legacy path
-        Path("/etc/alice/config.yaml"),
-        Path("config.yaml"),
-    ]
-    
-    config_file = None
-    for path in config_paths:
-        if path and path.exists():
-            config_file = path
-            break
-    
-    if not config_file:
+    # Edit the file the service actually loaded.  A second search order here
+    # used to let the panel save to a file the loader never read.
+    config_file = get_config_path()
+    if config_file is None or not config_file.exists():
         raise HTTPException(status_code=500, detail="Config file not found")
     
     # Read saved config from file (preserving comments)
@@ -3367,102 +3416,120 @@ async def get_config(admin: bool = Depends(verify_admin_key)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read config: {str(e)}")
     
-    # Return saved config with redacted secrets
-    server_cfg = saved_config.get("server", {})
-    models_cfg = saved_config.get("models", {})
-    generation_cfg = saved_config.get("generation", {})
-    storage_cfg = saved_config.get("storage", {})
-    logging_cfg = saved_config.get("logging", {})
-    audio_cfg = saved_config.get("audio", {})
-    model_cache_cfg = saved_config.get("model_cache", {})
-    
+    # Return saved config with redacted secrets.  Defaults come from the
+    # config models so the panel can never disagree with the loader.
+    def _value(section: str, setting: str) -> Any:
+        raw = saved_config.get(section) or {}
+        if isinstance(raw, dict) and setting in raw:
+            return raw[setting]
+        section_obj = getattr(config, section, None)
+        field = type(section_obj).model_fields.get(setting) if section_obj is not None else None
+        return field.get_default(call_default_factory=True) if field is not None else None
+
+    def _path(section: str, setting: str) -> Optional[str]:
+        value = _value(section, setting)
+        return str(value) if value not in (None, "") else None
+
+    def _secret(section: str, setting: str) -> Optional[str]:
+        return "***" if _value(section, setting) else None
+
+    def _section(section: str, *names: str) -> Dict[str, Any]:
+        return {name: _value(section, name) for name in names}
+
     return {
         "server": {
-            "host": server_cfg.get("host", "0.0.0.0"),
-            "port": server_cfg.get("port", 8080),
-            "api_key": "***" if server_cfg.get("api_key") else None,
-            "require_auth": server_cfg.get("require_auth", False),
-            "registrationMode": server_cfg.get("registration_mode", "disabled"),
-            "session_timeout_seconds": server_cfg.get("session_timeout_seconds", 900),
-            "block_nsfw": server_cfg.get("block_nsfw", True),
+            "host": _value("server", "host"),
+            "port": _value("server", "port"),
+            "api_key": _secret("server", "api_key"),
+            "require_auth": _value("server", "require_auth"),
+            "registration_mode": _value("server", "registration_mode"),
+            # Report the value in force rather than the value on disk.  This
+            # setting is applied live, so showing the file copy meant the admin
+            # panel displayed 86400 while the running service still used 900.
+            "session_timeout_seconds": get_session_timeout(),
+            "block_nsfw": _value("server", "block_nsfw"),
         },
         "models": {
-            "directory": str(models_cfg.get("directory", "./models")),
-            "auto_unload_timeout": models_cfg.get("auto_unload_timeout", 0),
-            "default_model": models_cfg.get("default_model"),
-            "civitai_api_key": "***" if models_cfg.get("civitai_api_key") else None,
-            "huggingface_token": "***" if models_cfg.get("huggingface_token") else None,
+            "directory": _path("models", "directory"),
+            "auto_unload_timeout": _value("models", "auto_unload_timeout"),
+            "default_model": _value("models", "default_model"),
+            "civitai_api_key": _secret("models", "civitai_api_key"),
+            "huggingface_token": _secret("models", "huggingface_token"),
         },
         "generation": {
-            "default_steps": generation_cfg.get("default_steps", 25),
-            "default_guidance_scale": generation_cfg.get("default_guidance_scale", 7.5),
-            "default_scheduler": generation_cfg.get("default_scheduler", "ddim"),
-            "default_width": generation_cfg.get("default_width", 512),
-            "default_height": generation_cfg.get("default_height", 512),
-            "max_concurrent": generation_cfg.get("max_concurrent", 1),
-            "request_timeout": generation_cfg.get("request_timeout", 300),
-            "backend": generation_cfg.get("backend", "auto"),
-            "sdcpp_binary": str(generation_cfg.get("sdcpp_binary")) if generation_cfg.get("sdcpp_binary") else None,
-            "sdcpp_threads": generation_cfg.get("sdcpp_threads", 8),
-            "force_cpu": generation_cfg.get("force_cpu", False),
-            "force_float32": generation_cfg.get("force_float32", False),
-            "force_bfloat16": generation_cfg.get("force_bfloat16", False),
-            "device_map": generation_cfg.get("device_map", ""),
-            "enable_vae_slicing": generation_cfg.get("enable_vae_slicing", True),
-            "enable_vae_tiling": generation_cfg.get("enable_vae_tiling", False),
-            "enable_model_cpu_offload": generation_cfg.get("enable_model_cpu_offload", False),
-            "enable_sequential_cpu_offload": generation_cfg.get("enable_sequential_cpu_offload", False),
-            "attention_slice_size": generation_cfg.get("attention_slice_size", "auto"),
-            "vae_decode_cpu": generation_cfg.get("vae_decode_cpu", False),
-            # PyTorch-specific optimizations
-            "enable_torch_compile": generation_cfg.get("enable_torch_compile", False),
-            "torch_compile_mode": generation_cfg.get("torch_compile_mode", "reduce-overhead"),
-            "warmup_compile": generation_cfg.get("warmup_compile", True),
-            # Vulkan/sdcpp-specific optimizations
-            "enable_flash_attention": generation_cfg.get("enable_flash_attention", True),
-            "vae_conv_direct": generation_cfg.get("vae_conv_direct", True),
-            "diffusion_conv_direct": generation_cfg.get("diffusion_conv_direct", False),
-            "enable_mmap": generation_cfg.get("enable_mmap", False),
-            "keep_clip_on_cpu": generation_cfg.get("keep_clip_on_cpu", False),
-            "circular": generation_cfg.get("circular", False),
-            "cancel_on_disconnect": generation_cfg.get("cancel_on_disconnect", False),
-            "max_cached_models": generation_cfg.get("max_cached_models", 2),
-            "vram_evict_threshold_gb": generation_cfg.get("vram_evict_threshold_gb", 2.0),
-            "max_cpu_cached_models": generation_cfg.get("max_cpu_cached_models", 8),
+            **_section(
+                "generation",
+                "default_steps",
+                "default_guidance_scale",
+                "default_scheduler",
+                "default_width",
+                "default_height",
+                "max_concurrent",
+                "request_timeout",
+                "backend",
+                "sdcpp_threads",
+                "force_cpu",
+                "force_float32",
+                "force_bfloat16",
+                "enable_vae_slicing",
+                "enable_vae_tiling",
+                "enable_model_cpu_offload",
+                "enable_sequential_cpu_offload",
+                "attention_slice_size",
+                "vae_decode_cpu",
+                "enable_torch_compile",
+                "torch_compile_mode",
+                "warmup_compile",
+                "enable_flash_attention",
+                "vae_conv_direct",
+                "diffusion_conv_direct",
+                "enable_mmap",
+                "keep_clip_on_cpu",
+                "circular",
+                "cancel_on_disconnect",
+                "max_cached_models",
+                "vram_evict_threshold_gb",
+                "max_cpu_cached_models",
+            ),
+            "sdcpp_binary": _path("generation", "sdcpp_binary"),
+            "device_map": _path("generation", "device_map"),
         },
         "storage": {
-            "images_directory": str(storage_cfg.get("images_directory", "./images")),
-            "max_storage_gb": storage_cfg.get("max_storage_gb", 100),
-            "retention_days": storage_cfg.get("retention_days", 7),
-            "gallery_page_size": storage_cfg.get("gallery_page_size", 100),
+            "images_directory": _path("storage", "images_directory"),
+            "max_storage_gb": _value("storage", "max_storage_gb"),
+            "retention_days": _value("storage", "retention_days"),
+            "public_image_expiration_hours": _value("storage", "public_image_expiration_hours"),
+            "gallery_page_size": _value("storage", "gallery_page_size"),
         },
         "logging": {
-            "level": logging_cfg.get("level", "WARNING"),
-            "file": str(logging_cfg.get("file", "")),
-            "max_size_mb": logging_cfg.get("max_size_mb", 100),
-            "backup_count": logging_cfg.get("backup_count", 5),
+            "level": _value("logging", "level"),
+            "file": _path("logging", "file"),
+            "max_size_mb": _value("logging", "max_size_mb"),
+            "backup_count": _value("logging", "backup_count"),
         },
-        "audio": {
-            "enabled": audio_cfg.get("enabled", True),
-            "default_model": audio_cfg.get("default_model", "stable-audio-open-1.0"),
-            "default_seconds": audio_cfg.get("default_seconds", 30),
-            "default_steps": audio_cfg.get("default_steps", 100),
-            "default_cfg_scale": audio_cfg.get("default_cfg_scale", 7.0),
-            "max_concurrent": audio_cfg.get("max_concurrent", 1),
-            "unload_after_generate": audio_cfg.get("unload_after_generate", True),
-            "request_timeout_seconds": audio_cfg.get("request_timeout_seconds", 1800),
-            "force_fp32": audio_cfg.get("force_fp32", False),
-            "vae_decode_cpu": audio_cfg.get("vae_decode_cpu", False),
-        },
+        "audio": _section(
+            "audio",
+            "enabled",
+            "default_model",
+            "default_seconds",
+            "default_steps",
+            "default_cfg_scale",
+            "max_concurrent",
+            "unload_after_generate",
+            "request_timeout_seconds",
+            "force_fp32",
+            "vae_decode_cpu",
+        ),
         "model_cache": {
-            "enabled": model_cache_cfg.get("enabled", True),
-            "database_path": str(model_cache_cfg.get("database_path", "./data/model_cache.db")),
-            "sync_on_startup": model_cache_cfg.get("sync_on_startup", False),
-            "sync_interval_hours": model_cache_cfg.get("sync_interval_hours", 24),
-            "civitai_page_limit": model_cache_cfg.get("civitai_page_limit"),
-            "huggingface_limit": model_cache_cfg.get("huggingface_limit", 10000),
+            "enabled": _value("model_cache", "enabled"),
+            "database_path": _path("model_cache", "database_path"),
+            "sync_on_startup": _value("model_cache", "sync_on_startup"),
+            "sync_interval_hours": _value("model_cache", "sync_interval_hours"),
+            "civitai_page_limit": _value("model_cache", "civitai_page_limit"),
+            "huggingface_limit": _value("model_cache", "huggingface_limit"),
         },
     }
+
 
 
 @app.put("/v1/admin/config")
@@ -3475,6 +3542,10 @@ async def update_config(
     
     Accepts a dictionary of section.key = value pairs to update.
     Changes are saved to the config file and take effect on next restart.
+
+    Every value is validated against the model the loader uses before anything
+    is written, so a bad value is rejected with 422 instead of being persisted
+    and deliberately failing at the next restart.
     
     Example:
         {
@@ -3483,97 +3554,97 @@ async def update_config(
             "models.civitai_api_key": "your-key-here"
         }
     """
-    # Find config file path - check ALICE_CONFIG env var first, then known paths
-    env_config = os.environ.get("ALICE_CONFIG")
-    
-    config_paths = [
-        Path(env_config) if env_config else None,
-        Path.home() / ".config" / "alice" / "config.yaml",
-        Path.home() / ".config" / "ALICE" / "config.yaml",  # Legacy path
-        Path("/etc/alice/config.yaml"),
-        Path("config.yaml"),
-    ]
-    
-    config_file = None
-    for path in config_paths:
-        if path and path.exists():
-            config_file = path
-            break
-    
-    if not config_file:
+    # Edit the file the service actually loaded.  A second search order here
+    # used to let the panel save to a file the loader never read.
+    config_file = get_config_path()
+    if config_file is None or not config_file.exists():
         raise HTTPException(status_code=500, detail="Config file not found")
     
-    # Read current config (preserving comments)
-    current_config = read_config_file(config_file)
-    
-    # Apply updates
-    changes_made = []
+    # Validate everything before touching the file so a rejected value cannot
+    # leave the saved config and the running config disagreeing.
+    validated: Dict[str, Any] = {}
+    errors = []
     for key, value in updates.items():
         parts = key.split(".")
         if len(parts) != 2:
+            errors.append({"key": key, "error": "expected 'section.setting'"})
             continue
-        
         section, setting = parts
-        
-        # Ensure section exists
+        try:
+            validated[key] = validate_setting(section, setting, value)
+        except ConfigUpdateError as exc:
+            errors.append({"key": key, "error": str(exc)})
+
+    if errors:
+        # A string detail keeps the admin panel's error toast readable; the
+        # structured list stays available for programmatic callers.
+        summary = "; ".join(f"{e['key']}: {e['error']}" for e in errors)
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": f"Configuration rejected, nothing was saved. {summary}",
+                "errors": errors,
+            },
+        )
+
+    def _redact(setting: str, value: Any) -> Any:
+        """Hide secrets in logs and the response body."""
+        lowered = setting.lower()
+        if "key" in lowered or "token" in lowered:
+            return "***"
+        return value
+
+    def _for_yaml(value: Any) -> Any:
+        """Convert values PyYAML cannot serialise."""
+        if isinstance(value, Path):
+            return str(value)
+        return value
+
+    # Read current config (preserving comments)
+    current_config = read_config_file(config_file)
+
+    changes_made = []
+    for key, value in validated.items():
+        section, setting = key.split(".")
         if section not in current_config:
             current_config[section] = {}
-        
-        # Update value
         old_value = current_config[section].get(setting)
-        current_config[section][setting] = value
+        current_config[section][setting] = _for_yaml(value)
         changes_made.append({
             "key": key,
-            "old_value": "***" if "key" in setting.lower() or "token" in setting.lower() else old_value,
-            "new_value": "***" if "key" in setting.lower() or "token" in setting.lower() else value,
+            "old_value": _redact(setting, old_value),
+            "new_value": _redact(setting, value),
         })
-        
-        logger.info("Config updated: %s = %s", key, "***" if "key" in setting.lower() or "token" in setting.lower() else value)
-    
+        logger.info("Config updated: %s = %s", key, _redact(setting, value))
+
     # Write updated config (preserving comments)
     try:
         write_config_file(config_file, current_config)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save config: {str(e)}")
 
-    # Update in-memory config so runtime-effective settings (timeouts,
-    # max_concurrent, NSFW flag, etc.) take effect immediately without
-    # requiring a service restart.  Structural settings (backend, paths,
-    # log level) still require a restart but the file is already updated.
-    for key, value in updates.items():
-        parts = key.split(".")
-        if len(parts) != 2:
-            continue
-        section, setting = parts
+    # Update in-memory config so runtime-effective settings (timeouts, NSFW
+    # flag, audio defaults, etc.) take effect immediately.  Structural settings
+    # (backend, paths, log file) still need a restart even though the file is
+    # already updated.
+    for key, value in validated.items():
+        section, setting = key.split(".")
         section_obj = getattr(config, section, None)
-        if section_obj is not None and hasattr(section_obj, setting):
-            try:
-                type_hint = type(getattr(section_obj, setting))
-                if type_hint is bool and isinstance(value, str):
-                    setattr(section_obj, setting, value == "true")
-                elif type_hint is int and isinstance(value, str):
-                    setattr(section_obj, setting, int(float(value)))
-                elif type_hint is float and isinstance(value, str):
-                    setattr(section_obj, setting, float(value))
-                else:
-                    setattr(section_obj, setting, value)
-            except (ValueError, TypeError):
-                pass
+        if section_obj is not None and setting in type(section_obj).model_fields:
+            setattr(section_obj, setting, value)
 
-    # Reconfigure session timeout if it was changed
-    if "server.session_timeout_seconds" in updates:
-        try:
-            new_timeout = int(float(updates["server.session_timeout_seconds"]))
-            set_session_timeout(new_timeout)
-        except (ValueError, TypeError):
-            pass
+    # Settings that need more than an attribute assignment.
+    if "server.session_timeout_seconds" in validated:
+        set_session_timeout(validated["server.session_timeout_seconds"])
+    if "logging.level" in validated:
+        setup_logging(config.logging)
 
     return {
         "status": "updated",
         "message": "Configuration saved. Settings marked [Live] take effect immediately; restart service for other changes.",
         "changes": changes_made,
         "config_file": str(config_file),
-        "live_updated": list(updates.keys()),
+        "live_updated": list(validated.keys()),
     }
 
 
@@ -3888,9 +3959,9 @@ async def create_audio_generation(
     and unloads the model afterwards (see `audio.unload_after_generate`)
     so the next image generation resumes immediately.
     """
-    if audio_backend is None:
-        if not config.audio.enabled:
-            raise HTTPException(status_code=503, detail="Audio generation disabled in config")
+    if not config.audio.enabled:
+        raise HTTPException(status_code=503, detail="Audio generation disabled in config")
+    if _build_audio_backend() is None:
         raise HTTPException(
             status_code=503,
             detail="Audio backend unavailable. Install stable-audio-tools and torchaudio.",

@@ -343,8 +343,12 @@ class AudioBackend:
                 # Filter to only the parameters the selected class accepts.
                 engine_kwargs = {
                     "output_dir": self.output_dir,
-                    "force_fp32": self.config.generation.force_float32,
-                    "vae_decode_cpu": self.config.generation.vae_decode_cpu,
+                    # audio.* are extra switches on top of the generation-wide
+                    # knobs, so turning either on always forces the behaviour
+                    # the admin panel describes without un-setting what the
+                    # generation backend requires.
+                    "force_fp32": self.config.audio.force_fp32 or self.config.generation.force_float32,
+                    "vae_decode_cpu": self.config.audio.vae_decode_cpu or self.config.generation.vae_decode_cpu,
                     "force_bfloat16": self.config.generation.force_bfloat16,
                 }
                 sig = inspect.signature(engine_cls.__init__)
