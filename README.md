@@ -7,7 +7,7 @@
 
 I built ALICE for fun. I wanted to generate images and music on my own hardware without paying per image or track. Nothing fit, so I built something that runs Stable Diffusion and audio models locally — through a web UI, an OpenAI-compatible API, or SAM's chat.
 
-[Website](https://www.syntheticautonomicmind.org) | [GitHub](https://github.com/SyntheticAutonomicMind/ALICE) | [Issues](https://github.com/SyntheticAutonomicMind/ALICE/issues)
+[Website](https://www.syntheticautonomicmind.org) | [GitHub](https://github.com/SyntheticAutonomicMind/ALICE) | [Issues](https://github.com/SyntheticAutonomicMind/ALICE/issues) | [Discussions](https://github.com/orgs/SyntheticAutonomicMind/discussions)
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
@@ -327,6 +327,6 @@ ALICE runs on your hardware. Generated images and audio stay local by default. M
 
 GPL-3.0. Created by Andrew Wyatt (fewtarius).
 
-[Website](https://www.syntheticautonomicmind.org) | [github.com/SyntheticAutonomicMind/ALICE](https://github.com/SyntheticAutonomicMind/ALICE)
+[Website](https://www.syntheticautonomicmind.org) | [github.com/SyntheticAutonomicMind/ALICE](https://github.com/SyntheticAutonomicMind/ALICE) | [Discussions](https://github.com/orgs/SyntheticAutonomicMind/discussions)
 
 Built with: [Stable Diffusion](https://github.com/CompVis/stable-diffusion), [diffusers](https://github.com/huggingface/diffusers), [FastAPI](https://github.com/tiangolo/fastapi), [PyTorch](https://pytorch.org/)
