@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: CC-BY-NC-4.0 -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2025-2026 Andrew Wyatt (Fewtarius) -->
+
 # TTM Memory Tuning Guide for AMD APUs
 
 **Created:** December 25, 2025  
@@ -1029,7 +1032,5 @@ chmod +x ttm-calculator.sh
 
 ## License
 
-SPDX-License-Identifier: GPL-3.0-only  
-SPDX-FileCopyrightText: Copyright (c) 2025 Andrew Wyatt (Fewtarius)
-
-This document is part of the ALICE project.
+This document is part of the ALICE project and is licensed under CC-BY-NC-4.0.
+Source code in the project is licensed under GPL-3.0-only.
