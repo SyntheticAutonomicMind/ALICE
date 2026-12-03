@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-NC-4.0 -->
-<!-- SPDX-FileCopyrightText: Copyright (c) 2025 Andrew Wyatt (Fewtarius) -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2025 Andrew Wyatt (Fewtarius) and contributors -->
 
 # ALICE Architecture
 
