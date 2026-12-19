@@ -398,6 +398,10 @@ def test_admin_config_reports_only_real_fields_with_model_defaults(admin_client)
     Guards against the panel inventing keys, dropping keys, or hardcoding a
     fallback that drifts from the loader (generation.default_scheduler used to
     report 'ddim' while the model defaulted to 'dpm++_sde_karras').
+
+    server.session_timeout_seconds is the one exception: the endpoint reports
+    the timeout in force rather than the file copy, so it is compared against
+    auth.get_session_timeout() instead of the model default.
     """
     import pathlib
 
@@ -422,6 +426,16 @@ def test_admin_config_reports_only_real_fields_with_model_defaults(admin_client)
         assert not unknown, f"{section} reports fields that do not exist: {sorted(unknown)}"
 
         for name, value in reported.items():
+            if (section, name) == ("server", "session_timeout_seconds"):
+                # Reported as the timeout in force, not the file copy, so it
+                # can differ from the model default when an earlier config load
+                # set the process global.
+                assert value == auth.get_session_timeout(), (
+                    f"server.session_timeout_seconds reported {value!r}, "
+                    f"in force is {auth.get_session_timeout()!r}"
+                )
+                continue
+
             default = model_fields[name].get_default(call_default_factory=True)
             assert normalize(value) == normalize(default), (
                 f"{section}.{name} reported {value!r}, model default is {default!r}"
