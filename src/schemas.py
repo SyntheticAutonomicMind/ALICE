@@ -150,7 +150,7 @@ class ModelInfo(BaseModel):
     id: str = Field(..., description="Model ID (e.g., sd/stable-diffusion-v1-5)")
     object: str = Field(default="model")
     created: int = Field(..., description="Unix timestamp")
-    owned_by: str = Field(default="alice", alias="ownedBy")
+    owned_by: str = Field(default="alice")
     # ALICE-specific fields for the model management UI.  These are
     # ignored by OpenAI-compatible clients that only read the standard
     # fields above, but give the web UI the rich metadata it needs to
