@@ -186,11 +186,15 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 WantedBy=default.target
 ```
 
-Enable and start:
+Start:
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable alice
 systemctl --user start alice
+```
+
+Enable at login (optional):
+```bash
+systemctl --user enable alice
 ```
 
 ### Docker Deployment

@@ -834,8 +834,9 @@ sudo -u alice /opt/alice/venv/bin/pip install -r requirements.txt
 # Install systemd service
 sudo cp alice.service /etc/systemd/system/
 sudo systemctl daemon-reload
+sudo systemctl start alice
+# Enable at login (optional):
 sudo systemctl enable alice
-sudo systemctl restart alice
 
 echo "Deployment complete!"
 echo "Service status:"
