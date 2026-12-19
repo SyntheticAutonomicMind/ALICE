@@ -277,34 +277,29 @@ EOF
     # Reload systemd
     log_info "Reloading systemd..."
     systemctl --user daemon-reload
-    
-    # Enable and start service
-    log_info "Enabling and starting ALICE service..."
-    systemctl --user enable alice
-    systemctl --user start alice
-    
-    # Wait for service to start
-    sleep 3
-    
-    # Check status
-    if systemctl --user is-active --quiet alice; then
-        local config_port=$(grep "port:" "${CONFIG_DIR}/config.yaml" | head -1 | awk '{print $2}')
-        log_info "ALICE installed and running!"
-        log_info ""
-        log_info "Access the web interface at: http://localhost:${config_port}/web/"
-        log_info "API documentation at: http://localhost:${config_port}/docs"
-        log_info ""
-        log_info "On first run, check the logs for your temporary admin API key:"
-        log_info "  journalctl --user -u alice | grep 'admin'"
-        log_info ""
-        log_info "To add models, copy .safetensors files to:"
-        log_info "  ${DATA_DIR}/models/"
-        log_info ""
-        log_info "Or use the Download page to get models from CivitAI/HuggingFace"
-    else
-        log_error "Service failed to start. Check logs with:"
-        log_error "  journalctl --user -u alice -n 50"
-    fi
+
+    # Installed but left disabled and stopped, matching install.sh.
+    # Enabling at login is opt-in so a fresh install cannot start generating
+    # or hold VRAM before the user has configured it.
+    local config_port=$(grep "port:" "${CONFIG_DIR}/config.yaml" | head -1 | awk '{print $2}')
+    log_info "Service installed (disabled by default)."
+    log_info ""
+    log_info "Start the service:"
+    log_info "  systemctl --user start alice"
+    log_info "Enable at login (optional):"
+    log_info "  systemctl --user enable alice"
+    log_info ""
+    log_info "Once running:"
+    log_info "  Web interface: http://localhost:${config_port}/web/"
+    log_info "  API docs:      http://localhost:${config_port}/docs"
+    log_info ""
+    log_info "On first run, check the logs for your temporary admin API key:"
+    log_info "  journalctl --user -u alice | grep 'admin'"
+    log_info ""
+    log_info "To add models, copy .safetensors files to:"
+    log_info "  ${DATA_DIR}/models/"
+    log_info ""
+    log_info "Or use the Download page to get models from CivitAI/HuggingFace"
 }
 
 uninstall_alice() {

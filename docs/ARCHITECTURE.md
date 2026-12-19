@@ -487,8 +487,9 @@ pip install -r requirements.txt
 ```bash
 sudo cp alice.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable alice
 sudo systemctl start alice
+# Enable at login (optional):
+sudo systemctl enable alice
 ```
 
 4. **Configure nginx (reverse proxy):**
