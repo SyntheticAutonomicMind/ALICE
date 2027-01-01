@@ -228,6 +228,46 @@ def find_missing_keys(
     return missing
 
 
+def _strip_migration_header(doc: Any) -> None:
+    """Remove a previously-written migration header from a config document.
+
+    ``migrate_config`` prepends a header block ("# Configuration migrated to
+    version ...", the added/removed counts, and the backup path) on every run.
+    With ruamel's round-trip loader the previous run's header survives as the
+    document's start comment, so each migration stacked another block on top
+    and the file grew without bound. This drops the leading header lines (and
+    the blank ``#`` separator that follows each block) before the new header is
+    written. Genuine user comments, which do not match the header signatures,
+    are left in place.
+
+    Args:
+        doc: The ruamel CommentedMap about to be written. No-op for plain dicts.
+    """
+    ca = getattr(doc, "ca", None)
+    comment = getattr(ca, "comment", None) if ca is not None else None
+    # comment is [post_key_comment_or_None, [leading_comment_tokens, ...]]
+    if not (isinstance(comment, list) and len(comment) > 1) or not comment[1]:
+        return
+
+    tokens = comment[1]
+    signatures = (
+        "# Configuration migrated to version",
+        "# Added ",
+        "# Removed ",
+        "# Original backed up to:",
+    )
+    while tokens:
+        value = getattr(tokens[0], "value", None)
+        text = (value if value is not None else str(tokens[0])).strip()
+        if text.startswith(signatures) or text == "#":
+            tokens.pop(0)
+        else:
+            break
+
+    if not tokens:
+        ca.comment = None
+
+
 def migrate_config(
     config_path: Optional[str] = None,
     backup: bool = True,
@@ -382,13 +422,13 @@ def migrate_config(
             if target is not None and isinstance(target, dict) and key in target:
                 del target[key]
 
-    # Write updated config — preserving comments when ruamel is available
+    # Write updated config - preserving comments when ruamel is available
     try:
         if yaml_rt is not None:
             # ruamel round-trip: preserves comments, key order, and quoting.
-            # We prepend the migration header manually (instead of
-            # yaml_set_start_comment which would overwrite existing
-            # top-level comments) so user annotations survive.
+            # Drop any header written by a previous migration before prepending
+            # the new one, so the header block does not accumulate across runs.
+            _strip_migration_header(user_config)
             with open(path, "w") as f:
                 f.write(
                     f"# Configuration migrated to version {__version__}\n"

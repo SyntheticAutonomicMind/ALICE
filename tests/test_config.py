@@ -432,3 +432,51 @@ def test_config_migration_cancel_on_disconnect_with_env_var(tmp_path, monkeypatc
         "After removal, default_factory should read env var = true"
 
 
+
+
+def test_config_migration_does_not_stack_headers(tmp_path):
+    """A previous migration header is replaced, not appended to.
+
+    Regression: migrate_config prepended a header block on every run, but the
+    ruamel round-trip loader preserved the prior header as the document's start
+    comment, so the file grew a new header block each time it migrated.
+    """
+    from src.config_migration import migrate_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "# Configuration migrated to version 20260223.1\n"
+        "# Added 8 new setting(s) with defaults\n"
+        "# Original backed up to: config.20260819T223152.bak\n"
+        "#\n"
+        "server:\n  host: 0.0.0.0\n  port: 8090\n",
+        encoding="utf-8",
+    )
+
+    migrate_config(config_path=str(config_file), backup=False)
+    content = config_file.read_text(encoding="utf-8")
+    assert content.count("Configuration migrated to version") == 1, (
+        "migration header should not accumulate across runs"
+    )
+
+    # Running again must stay at one header (idempotent).
+    migrate_config(config_path=str(config_file), backup=False)
+    content = config_file.read_text(encoding="utf-8")
+    assert content.count("Configuration migrated to version") == 1
+
+
+def test_config_migration_strips_old_header_keeps_user_comment(tmp_path):
+    """Stripping the old header must not remove genuine user comments."""
+    from src.config_migration import migrate_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "# My custom config\n"
+        "server:\n  host: 0.0.0.0\n  port: 8090\n",
+        encoding="utf-8",
+    )
+    migrate_config(config_path=str(config_file), backup=False)
+    content = config_file.read_text(encoding="utf-8")
+    assert "My custom config" in content
+    # Exactly one migration header.
+    assert content.count("Configuration migrated to version") == 1
