@@ -322,47 +322,11 @@ async def lifespan(app: FastAPI):
     
     # NOTE: /images/ endpoint is defined below with authentication
     # Images are NOT mounted as static files to enforce access control
-    
-    # Web interface - serve static assets (CSS, JS) without auth
-    # Pages are served via custom endpoints with auth checks
-    web_dir = Path(__file__).parent.parent / "web"
-    if web_dir.exists():
-        # Mount style.css and app.js as static files (no auth needed for these)
-        @app.get("/web/style.css")
-        async def serve_style():
-            return FileResponse(
-                web_dir / "style.css",
-                media_type="text/css",
-                headers={"Cache-Control": "no-cache, must-revalidate"}
-            )
 
-        @app.get("/web/app.js")
-        async def serve_app_js():
-            return FileResponse(
-                web_dir / "app.js",
-                media_type="application/javascript",
-                headers={"Cache-Control": "no-cache, must-revalidate"}
-            )
-        
-        # Serve logo image
-        @app.get("/web/alice-logo.png")
-        async def serve_logo():
-            return FileResponse(web_dir / "alice-logo.png", media_type="image/png")
-        
-        # Serve fonts directory for offline use
-        @app.get("/web/fonts/{filename}")
-        async def serve_font(filename: str):
-            font_path = web_dir / "fonts" / filename
-            if not font_path.exists():
-                raise HTTPException(status_code=404, detail="Font file not found")
-            # Determine media type based on file extension
-            media_type = "font/ttf" if filename.endswith(".ttf") else "text/css"
-            return FileResponse(font_path, media_type=media_type)
-        
-        logger.info("Web interface endpoints configured at /web")
-    else:
-        logger.warning("Web directory not found at %s", web_dir)
-    
+    # Static web assets (style.css, app.js, logo, fonts) are registered at
+    # module scope, not here. Registering them inside lifespan re-ran on every
+    # startup and appended duplicate routes (duplicate OpenAPI operation IDs).
+
     # Scan for models
     models = model_registry.scan_models()
     logger.info("Found %d models", len(models))
@@ -550,6 +514,44 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 # Helper to get web directory path
 def _get_web_dir() -> Path:
     return Path(__file__).parent.parent / "web"
+
+
+# Static web assets. Registered at module scope (not inside lifespan) so they
+# are added to the route table exactly once. These need no auth.
+_WEB_DIR = _get_web_dir()
+
+
+@app.get("/web/style.css")
+async def serve_style():
+    return FileResponse(
+        _WEB_DIR / "style.css",
+        media_type="text/css",
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
+
+
+@app.get("/web/app.js")
+async def serve_app_js():
+    return FileResponse(
+        _WEB_DIR / "app.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
+
+
+@app.get("/web/alice-logo.png")
+async def serve_logo():
+    return FileResponse(_WEB_DIR / "alice-logo.png", media_type="image/png")
+
+
+@app.get("/web/fonts/{filename}")
+async def serve_font(filename: str):
+    font_path = _WEB_DIR / "fonts" / filename
+    if not font_path.exists():
+        raise HTTPException(status_code=404, detail="Font file not found")
+    # Determine media type based on file extension
+    media_type = "font/ttf" if filename.endswith(".ttf") else "text/css"
+    return FileResponse(font_path, media_type=media_type)
 
 
 def _verify_web_auth_cookie(alice_session: Optional[str]) -> bool:

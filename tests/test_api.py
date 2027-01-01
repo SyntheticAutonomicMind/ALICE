@@ -324,3 +324,36 @@ def test_gzip_skips_small_responses(client):
     )
     assert response.status_code == 200
     assert response.headers.get("content-encoding") is None
+
+
+def test_static_web_routes_registered_once():
+    """Static asset routes must be defined at module scope, not in lifespan.
+
+    Regression: the static handlers were registered inside lifespan(), so every
+    startup appended a duplicate route, producing duplicate OpenAPI operation
+    IDs. They now register once at import time.
+    """
+    from src.main import app
+
+    for path in (
+        "/web/style.css",
+        "/web/app.js",
+        "/web/alice-logo.png",
+        "/web/fonts/{filename}",
+    ):
+        matches = [r for r in app.routes if getattr(r, "path", None) == path]
+        assert len(matches) == 1, f"{path} registered {len(matches)} times"
+
+
+def test_openapi_schema_has_unique_operation_ids():
+    """The generated OpenAPI schema must not warn about duplicate operation IDs."""
+    import warnings
+
+    from src.main import app as alice_app
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        schema = alice_app.openapi()
+    dup = [w for w in caught if "Duplicate Operation ID" in str(w.message)]
+    assert not dup, f"duplicate operation ids: {[str(w.message) for w in dup]}"
+    assert schema["info"]["title"] == "ALICE"
