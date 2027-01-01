@@ -521,13 +521,18 @@ def _get_web_dir() -> Path:
 # are added to the route table exactly once. These need no auth.
 _WEB_DIR = _get_web_dir()
 
+# Static assets are revalidated every load (ETag/Last-Modified make the
+# revalidation a cheap 304). Applying this to the logo and fonts too, not just
+# CSS/JS, so a browser does not cache a stale logo across an upgrade.
+_STATIC_CACHE_HEADERS = {"Cache-Control": "no-cache, must-revalidate"}
+
 
 @app.get("/web/style.css")
 async def serve_style():
     return FileResponse(
         _WEB_DIR / "style.css",
         media_type="text/css",
-        headers={"Cache-Control": "no-cache, must-revalidate"},
+        headers=_STATIC_CACHE_HEADERS,
     )
 
 
@@ -536,13 +541,17 @@ async def serve_app_js():
     return FileResponse(
         _WEB_DIR / "app.js",
         media_type="application/javascript",
-        headers={"Cache-Control": "no-cache, must-revalidate"},
+        headers=_STATIC_CACHE_HEADERS,
     )
 
 
 @app.get("/web/alice-logo.png")
 async def serve_logo():
-    return FileResponse(_WEB_DIR / "alice-logo.png", media_type="image/png")
+    return FileResponse(
+        _WEB_DIR / "alice-logo.png",
+        media_type="image/png",
+        headers=_STATIC_CACHE_HEADERS,
+    )
 
 
 @app.get("/web/fonts/{filename}")
@@ -552,7 +561,7 @@ async def serve_font(filename: str):
         raise HTTPException(status_code=404, detail="Font file not found")
     # Determine media type based on file extension
     media_type = "font/ttf" if filename.endswith(".ttf") else "text/css"
-    return FileResponse(font_path, media_type=media_type)
+    return FileResponse(font_path, media_type=media_type, headers=_STATIC_CACHE_HEADERS)
 
 
 def _verify_web_auth_cookie(alice_session: Optional[str]) -> bool:

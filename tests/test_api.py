@@ -357,3 +357,20 @@ def test_openapi_schema_has_unique_operation_ids():
     dup = [w for w in caught if "Duplicate Operation ID" in str(w.message)]
     assert not dup, f"duplicate operation ids: {[str(w.message) for w in dup]}"
     assert schema["info"]["title"] == "ALICE"
+
+
+def test_static_assets_all_send_cache_control(client):
+    """Every static asset must send a Cache-Control header, not just CSS/JS.
+
+    Regression: the logo and fonts were served with no Cache-Control, so a
+    browser could cache a stale logo across an upgrade while CSS/JS revalidated.
+    """
+    for path in (
+        "/web/style.css",
+        "/web/app.js",
+        "/web/alice-logo.png",
+        "/web/fonts/inter.css",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.headers.get("cache-control") == "no-cache, must-revalidate", path
