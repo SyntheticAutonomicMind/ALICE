@@ -45,6 +45,7 @@ from .downloader import DownloadManager
 from .model_cache import ModelCacheService
 from .auth import AuthManager, get_inactivity_timeout, get_session_timeout, set_session_timeout
 from .gallery import GalleryManager, ImageRecord, AudioRecord
+from .thumbnails import make_thumbnail, thumbnail_path
 from .cancellation import get_cancellation_registry, CancellationError
 from .updater import init_update_manager, shutdown_update_manager, get_update_manager
 from .config_migration import migrate_config, read_config_file, write_config_file
@@ -2025,6 +2026,63 @@ async def serve_image(
     return FileResponse(image_path, media_type="image/png")
 
 
+@app.get("/images/{filename}/thumbnail")
+async def serve_image_thumbnail(
+    filename: str,
+    current_user: Any = Depends(get_current_user_optional),
+):
+    """
+    Serve a small WebP thumbnail for a gallery image.
+
+    Same access control as the full image. If the thumbnail file is missing
+    (images generated before thumbnails existed), it is generated once from the
+    full image and cached on disk. Falls back to the full image if a thumbnail
+    cannot be produced.
+    """
+    if gallery_manager is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+
+    # Path-traversal guard FIRST, before any database lookup
+    safe_name = Path(filename).name
+    if not safe_name or safe_name != filename or ".." in filename:
+        raise HTTPException(status_code=403, detail="Invalid filename")
+
+    image_id = Path(safe_name).stem
+    image_record = gallery_manager.get_image(image_id)
+    if not image_record:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    api_key_id = current_user.id if current_user else None
+    is_admin = current_user.get_access_level() == AccessLevel.ADMIN if current_user else False
+    if not image_record.is_accessible_by(api_key_id, is_admin):
+        raise HTTPException(
+            status_code=403,
+            detail="You don't have permission to access this image"
+        )
+
+    image_path = (config.storage.images_directory / safe_name).resolve()
+    images_root = config.storage.images_directory.resolve()
+    try:
+        image_path.relative_to(images_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Access denied")
+    if not image_path.exists():
+        raise HTTPException(status_code=404, detail="Image file not found")
+
+    # Serve the cached thumbnail, generating it on first request.
+    thumb = thumbnail_path(image_path)
+    if not thumb.exists():
+        # Generate off the event loop; Pillow work is CPU-bound.
+        await asyncio.to_thread(make_thumbnail, image_path, thumb)
+
+    if thumb.exists():
+        return FileResponse(thumb, media_type="image/webp")
+
+    # Thumbnail could not be produced (unreadable source); fall back to the
+    # full image so the grid still shows something.
+    return FileResponse(image_path, media_type="image/png")
+
+
 @app.get("/v1/gallery", response_model=GalleryListResponse)
 async def list_gallery_images(
     request: Request,
@@ -2091,12 +2149,13 @@ async def list_gallery_images(
     data = []
     for img in images:
         is_owner = bool(api_key_id and img.owner_api_key_id == api_key_id)
-        
+        image_url = f"{protocol}://{request_host}/images/{img.filename}"
+
         data.append(GalleryImageInfo(
             id=img.id,
             filename=img.filename,
-            url=f"{protocol}://{request_host}/images/{img.filename}",
-            thumbnail_url=None,  # Reserved for future thumbnail generation
+            url=image_url,
+            thumbnail_url=f"{image_url}/thumbnail",
             is_public=img.is_public,
             created_at=img.created_at,
             expires_at=img.expires_at,
@@ -2455,7 +2514,15 @@ async def delete_gallery_image(
         except Exception as e:
             logger.error("Failed to delete image file: %s", e)
             raise HTTPException(status_code=500, detail="Failed to delete image file")
-    
+
+    # Delete the thumbnail alongside the image, if present.
+    thumb = thumbnail_path(image_path)
+    if thumb.exists():
+        try:
+            thumb.unlink()
+        except OSError as e:
+            logger.warning("Failed to delete thumbnail %s: %s", thumb, e)
+
     return {"success": True}
 
 

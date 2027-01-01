@@ -1183,7 +1183,7 @@
         // ------------------------------------------------------------------
         function renderImageCardInner(img) {
             var modelName = (img.model || '').replace('sd/', '').substring(0, 20);
-            return '<img src="' + img.url + '" alt="' + escapeHtml(img.prompt).substring(0, 100) + '" loading="lazy">' +
+            return '<img src="' + (img.thumbnailUrl || img.url) + '" alt="' + escapeHtml(img.prompt).substring(0, 100) + '" loading="lazy">' +
                 '<div class="gallery-overlay">' +
                 '<div class="overlay-top">' +
                 '<span class="privacy-badge ' + (img.isPublic ? 'public' : 'private') + '">' + (img.isPublic ? 'Public' : 'Private') + '</span>' +

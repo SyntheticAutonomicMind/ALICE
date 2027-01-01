@@ -107,6 +107,7 @@ from PIL import Image
 from .base import BaseBackend
 from ..cancellation import CancellationToken, CancellationError
 from ..model_types import detect_single_file_type
+from ..thumbnails import make_thumbnail
 
 # Lazy import CompelForSDXL only when needed to avoid torchvision import at module load
 if TYPE_CHECKING:
@@ -2954,6 +2955,12 @@ class PyTorchBackend(BaseBackend):
                         img.save(path)
                         saved_paths.append(path)
                     image_path = saved_paths[0]  # Return first image path
+
+                # Generate small WebP thumbnails for the gallery grid.
+                # Best-effort: the on-demand thumbnail endpoint regenerates
+                # any that fail here.
+                for saved in saved_paths:
+                    make_thumbnail(saved)
                 
                 # Calculate statistics
                 generation_time = time.time() - start_time

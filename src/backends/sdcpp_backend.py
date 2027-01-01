@@ -20,6 +20,7 @@ from typing import Optional, Dict, Any, Tuple, List
 
 from .base import BaseBackend
 from ..cancellation import CancellationToken, CancellationError
+from ..thumbnails import make_thumbnail
 
 logger = logging.getLogger(__name__)
 
@@ -474,7 +475,11 @@ class SDCppBackend(BaseBackend):
                 raise RuntimeError("Image generation completed but output file not created")
             
             elapsed = time.time() - start_time
-            
+
+            # Generate a small WebP thumbnail for the gallery grid. Best-effort:
+            # the on-demand endpoint regenerates it if this fails.
+            make_thumbnail(output_path)
+
             # Build metadata
             metadata = {
                 "backend": "vulkan",

@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from threading import Lock
 
+from .thumbnails import thumbnail_path
+
 logger = logging.getLogger(__name__)
 
 
@@ -578,6 +580,14 @@ class GalleryManager:
                         logger.error("Failed to delete expired image file %s: %s", 
                                    image.filename, e)
                         continue
+
+                # Delete the thumbnail alongside the image, if present.
+                thumb = thumbnail_path(image_path)
+                if thumb.exists():
+                    try:
+                        thumb.unlink()
+                    except OSError as e:
+                        logger.warning("Failed to delete thumbnail %s: %s", thumb, e)
                 
                 # Remove from gallery
                 del self._images[img_id]
