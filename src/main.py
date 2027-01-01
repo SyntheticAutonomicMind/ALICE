@@ -604,15 +604,6 @@ async def serve_debug_cookies():
     return FileResponse(web_dir / "debug-cookies.html", media_type="text/html")
 
 
-@app.get("/web/emergency-admin.html", response_class=HTMLResponse)
-async def serve_emergency_admin():
-    """Serve the emergency admin access page - always accessible for debugging."""
-    web_dir = _get_web_dir()
-    if not (web_dir / "emergency-admin.html").exists():
-        raise HTTPException(status_code=404, detail="Page not found")
-    return FileResponse(web_dir / "emergency-admin.html", media_type="text/html")
-
-
 @app.get("/web/images.html", response_class=HTMLResponse)
 async def serve_images(alice_session: Optional[str] = Cookie(None)):
     """Serve the image generation page - requires authentication."""
