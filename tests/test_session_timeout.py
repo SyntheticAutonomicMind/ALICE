@@ -529,3 +529,51 @@ def test_put_model_keys_reach_download_manager(admin_client, monkeypatch):
 def client_put(admin_client, payload):
     client, _ = admin_client
     return client.put("/v1/admin/config", json=payload)
+
+
+# ---------------------------------------------------------------------------
+# Backend settings that previously had no admin UI (C2)
+# ---------------------------------------------------------------------------
+
+def test_backend_settings_are_writable_and_reported(admin_client):
+    """generation.gguf_backend / sdcpp_binary / warmup_compile round-trip.
+
+    These three settings existed in the config model but had no admin-panel
+    field, and gguf_backend was not even returned by GET /v1/admin/config, so
+    the panel could neither show nor change them. All three must be writable
+    via PUT and reported by GET.
+    """
+    client, _ = admin_client
+
+    response = client.put(
+        "/v1/admin/config",
+        json={
+            "generation.gguf_backend": "sdcpp",
+            "generation.sdcpp_binary": "/usr/local/bin/sd-cli",
+            "generation.warmup_compile": False,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert len(response.json()["changes"]) == 3
+
+    data = client.get("/v1/admin/config").json()["generation"]
+    assert data["gguf_backend"] == "sdcpp"
+    assert data["sdcpp_binary"] == "/usr/local/bin/sd-cli"
+    assert data["warmup_compile"] is False
+
+
+def test_admin_ui_exposes_backend_settings():
+    """The three backend settings must have data-key controls in admin.html."""
+    import pathlib
+    import re
+
+    html = (
+        pathlib.Path(__file__).parent.parent / "web" / "admin.html"
+    ).read_text(encoding="utf-8")
+    keys = set(re.findall(r'data-key="([^"]+)"', html))
+    for key in (
+        "generation.gguf_backend",
+        "generation.sdcpp_binary",
+        "generation.warmup_compile",
+    ):
+        assert key in keys, f"{key} has no admin control"

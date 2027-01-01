@@ -3548,6 +3548,7 @@ async def get_config(admin: bool = Depends(verify_admin_key)):
                 "max_concurrent",
                 "request_timeout",
                 "backend",
+                "gguf_backend",
                 "sdcpp_threads",
                 "force_cpu",
                 "force_float32",
