@@ -171,6 +171,7 @@ server:
 
 storage:
   images_directory: ${DATA_DIR}/images
+  audio_directory: ${DATA_DIR}/audio
   gallery_file: ${DATA_DIR}/data/gallery.json
   auth_directory: ${DATA_DIR}/auth
   max_storage_gb: 100

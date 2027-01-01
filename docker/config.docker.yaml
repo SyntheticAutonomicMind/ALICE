@@ -43,6 +43,7 @@ generation:
 
 storage:
   images_directory: /data/images
+  audio_directory: /data/audio
   gallery_file: /data/data/gallery.json
   auth_directory: /data/auth
   max_storage_gb: 100

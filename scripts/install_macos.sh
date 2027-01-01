@@ -93,6 +93,7 @@ install_files() {
         cp "${SOURCE_DIR}/config.yaml" "${CONFIG_DIR}/config.yaml"
         sed -i '' "s|directory: .*models|directory: ${MODELS_DIR}|g"          "${CONFIG_DIR}/config.yaml"
         sed -i '' "s|images_directory: .*|images_directory: ${IMAGES_DIR}|g"  "${CONFIG_DIR}/config.yaml"
+        sed -i '' "s|audio_directory: .*|audio_directory: ${DATA_DIR}/audio|g" "${CONFIG_DIR}/config.yaml"
         sed -i '' "s|gallery_file: .*|gallery_file: ${DATA_DIR}/gallery.json|g" "${CONFIG_DIR}/config.yaml"
         sed -i '' "s|auth_directory: .*|auth_directory: ${DATA_DIR}/auth|g"   "${CONFIG_DIR}/config.yaml"
         sed -i '' "s|database_path: .*|database_path: ${DATA_DIR}/model_cache.db|g" "${CONFIG_DIR}/config.yaml"

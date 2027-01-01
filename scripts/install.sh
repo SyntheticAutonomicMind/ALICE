@@ -154,6 +154,7 @@ install_files() {
         if [[ "$OS" == "linux" ]]; then
             sed -i "s|directory: .*models|directory: ${DATA_DIR}/models|g" "${CONFIG_DIR}/config.yaml"
             sed -i "s|images_directory: .*images|images_directory: ${DATA_DIR}/images|g" "${CONFIG_DIR}/config.yaml"
+            sed -i "s|audio_directory: .*audio|audio_directory: ${DATA_DIR}/audio|g" "${CONFIG_DIR}/config.yaml"
             sed -i "s|gallery_file: .*gallery.json|gallery_file: ${DATA_DIR}/data/gallery.json|g" "${CONFIG_DIR}/config.yaml"
             sed -i "s|auth_directory: .*auth|auth_directory: ${DATA_DIR}/data/auth|g" "${CONFIG_DIR}/config.yaml"
             sed -i "s|database_path: .*model_cache.db|database_path: ${DATA_DIR}/data/model_cache.db|g" "${CONFIG_DIR}/config.yaml"
@@ -169,6 +170,7 @@ install_files() {
         elif [[ "$OS" == "macos" ]]; then
             sed -i '' "s|directory: .*models|directory: ${DATA_DIR}/models|g" "${CONFIG_DIR}/config.yaml"
             sed -i '' "s|images_directory: .*images|images_directory: ${DATA_DIR}/images|g" "${CONFIG_DIR}/config.yaml"
+            sed -i '' "s|audio_directory: .*audio|audio_directory: ${DATA_DIR}/audio|g" "${CONFIG_DIR}/config.yaml"
             sed -i '' "s|gallery_file: .*gallery.json|gallery_file: ${DATA_DIR}/data/gallery.json|g" "${CONFIG_DIR}/config.yaml"
             sed -i '' "s|auth_directory: .*auth|auth_directory: ${DATA_DIR}/data/auth|g" "${CONFIG_DIR}/config.yaml"
             sed -i '' "s|database_path: .*model_cache.db|database_path: ${DATA_DIR}/data/model_cache.db|g" "${CONFIG_DIR}/config.yaml"
