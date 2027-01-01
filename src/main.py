@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException, Header, Depends, Request, Cookie
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, RedirectResponse
 
@@ -520,6 +521,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# GZip response compression. The web UI pages are self-contained HTML
+# (admin.html alone is ~120 KB); gzipped they travel at roughly a fifth of
+# the size. Added after CORS so it wraps responses on the way out while CORS
+# headers still apply. minimum_size skips trivial payloads.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 # =============================================================================

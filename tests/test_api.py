@@ -306,3 +306,21 @@ def test_redoc_endpoint(client):
     
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
+
+
+def test_gzip_compression_on_large_response(client):
+    """Large text responses are served gzipped when the client accepts it."""
+    response = client.get(
+        "/web/style.css", headers={"Accept-Encoding": "gzip"}
+    )
+    assert response.status_code == 200
+    assert response.headers.get("content-encoding") == "gzip"
+
+
+def test_gzip_skips_small_responses(client):
+    """Responses below the minimum size are not compressed."""
+    response = client.get(
+        "/health", headers={"Accept-Encoding": "gzip"}
+    )
+    assert response.status_code == 200
+    assert response.headers.get("content-encoding") is None
