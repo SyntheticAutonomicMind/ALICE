@@ -420,6 +420,31 @@ class GeneratorService:
             for backend in [self._backend, *self._routing_backends.values()]
         )
     
+    def update_generation_defaults(self, **defaults) -> None:
+        """Push changed generation defaults to every backend.
+
+        The admin panel mutates the in-memory ``config`` on save, but backends
+        captured these defaults as constructor arguments at startup, so a saved
+        change had no effect until restart.  Call this after updating
+        ``config.generation`` for the request-path defaults
+        (steps, guidance_scale, scheduler, width, height) so the next request
+        uses the new value.
+
+        Unknown keys are ignored. Backends that do not expose an attribute of
+        the same name are skipped.
+        """
+        backends = [self._backend, *self._routing_backends.values()]
+        for backend in backends:
+            for name, value in defaults.items():
+                if value is not None and hasattr(backend, name):
+                    setattr(backend, name, value)
+        # Keep the constructor kwargs used for lazily-created routing backends
+        # in sync, so a backend created after a settings change is not built
+        # with the original startup defaults.
+        for name, value in defaults.items():
+            if value is not None and name in self._backend_kwargs:
+                self._backend_kwargs[name] = value
+
     def get_queue_depth(self) -> int:
         """
         Get current queue depth.

@@ -385,6 +385,11 @@ def test_live_badges_name_only_settings_applied_at_runtime():
         "audio.request_timeout_seconds",
         "audio.unload_after_generate",
         "generation.cancel_on_disconnect",
+        "generation.default_guidance_scale",
+        "generation.default_height",
+        "generation.default_scheduler",
+        "generation.default_steps",
+        "generation.default_width",
         "generation.request_timeout",
         "server.block_nsfw",
         "server.session_timeout_seconds",
@@ -466,3 +471,61 @@ def test_config_path_follows_the_loader_not_a_search_order(tmp_path, monkeypatch
         assert config_module.get_config_path() == loaded
     finally:
         config_module._CONFIG_PATH = saved
+
+
+# ---------------------------------------------------------------------------
+# Generation defaults reach the live backend on save
+# ---------------------------------------------------------------------------
+
+def test_put_generation_defaults_reaches_backend(admin_client, monkeypatch):
+    """A saved generation default must propagate to the running generator.
+
+    Regression: PUT /v1/admin/config updated config.generation in memory, but
+    the backend held a constructor snapshot, so the next generation used the
+    old value until restart.
+    """
+    from src import main
+
+    fake_backend = type("B", (), {"default_steps": 25})()
+    fake_generator = type(
+        "G",
+        (),
+        {
+            "_backend": fake_backend,
+            "_routing_backends": {},
+            "update_generation_defaults": (
+                lambda self, **kw: [
+                    setattr(b, k, v)
+                    for b in [self._backend]
+                    for k, v in kw.items()
+                ]
+            ),
+        },
+    )()
+    monkeypatch.setattr(main, "generator", fake_generator)
+
+    response = client_put(admin_client, {"generation.default_steps": 42})
+
+    assert response.status_code == 200
+    assert fake_backend.default_steps == 42
+
+
+def test_put_model_keys_reach_download_manager(admin_client, monkeypatch):
+    """A saved CivitAI key must reach the download manager, not just config."""
+    from src import main
+
+    fake_dm = type("DM", (), {"civitai_api_key": "old"})()
+    monkeypatch.setattr(main, "download_manager", fake_dm)
+    monkeypatch.setattr(main, "model_cache_service", None)
+
+    response = client_put(
+        admin_client, {"models.civitai_api_key": "new-key"}
+    )
+
+    assert response.status_code == 200
+    assert fake_dm.civitai_api_key == "new-key"
+
+
+def client_put(admin_client, payload):
+    client, _ = admin_client
+    return client.put("/v1/admin/config", json=payload)

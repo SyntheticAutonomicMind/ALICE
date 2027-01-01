@@ -129,6 +129,20 @@ audio_backend: Optional[AudioBackend] = None
 _startup_time: Optional[float] = None
 _background_tasks: set[asyncio.Task] = set()
 
+# generation.* settings the backends consume as request-path defaults. These
+# were captured as constructor args at startup, so a saved change is pushed to
+# the live backends via GeneratorService.update_generation_defaults() rather
+# than waiting for a restart. Maps to backend attributes default_<setting>.
+_GENERATION_DEFAULT_ATTRS = frozenset(
+    {
+        "default_steps",
+        "default_guidance_scale",
+        "default_scheduler",
+        "default_width",
+        "default_height",
+    }
+)
+
 
 def _build_audio_backend() -> Optional[AudioBackend]:
     """Create the audio backend if config enables it and the deps import.
@@ -3645,6 +3659,28 @@ async def update_config(
         set_session_timeout(validated["server.session_timeout_seconds"])
     if "logging.level" in validated:
         setup_logging(config.logging)
+
+    # The generation defaults are consumed by the backends, which captured
+    # them as constructor arguments at startup. Push the new values so the
+    # next generation uses them without a restart.
+    if generator is not None:
+        backend_defaults = {}
+        for key, value in validated.items():
+            section, setting = key.split(".")
+            if section == "generation" and setting in _GENERATION_DEFAULT_ATTRS:
+                backend_defaults[setting] = value
+        if backend_defaults:
+            generator.update_generation_defaults(**backend_defaults)
+
+    # CivitAI/HF credentials are snapshotted into the download manager and
+    # model cache at startup; refresh those copies so a saved key works for
+    # the next download or catalog sync without a restart.
+    for key, value in validated.items():
+        section, setting = key.split(".")
+        if section == "models" and setting in ("civitai_api_key", "huggingface_token"):
+            for service in (download_manager, model_cache_service):
+                if service is not None and hasattr(service, setting):
+                    setattr(service, setting, value)
 
     return {
         "status": "updated",

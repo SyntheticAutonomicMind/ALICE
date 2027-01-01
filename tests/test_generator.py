@@ -302,3 +302,46 @@ def test_pytorch_backend_gpu_info():
     assert "memory_total" in info
     assert "utilization" in info
     assert "stats_available" in info
+
+
+@pytest.mark.skipif(not HAS_TORCH_AND_BACKEND, reason="torch/diffusers not installed")
+def test_update_generation_defaults_reaches_backend():
+    """Saved generation defaults must reach the live backend, not just config.
+
+    Regression: the admin panel mutated config.generation but the backend kept
+    the constructor snapshot, so a saved Default Steps change had no effect
+    until restart.
+    """
+    from src.generator import GeneratorService
+
+    generator = GeneratorService(
+        images_dir=Path("./test_images"),
+        backend_name="pytorch",
+        default_steps=25,
+        default_guidance_scale=7.5,
+        default_scheduler="euler_a",
+        default_width=512,
+        default_height=512,
+    )
+    assert generator._backend.default_steps == 25
+
+    generator.update_generation_defaults(default_steps=42)
+
+    assert generator._backend.default_steps == 42
+    # Constructor kwargs used for lazily-created routing backends stay in sync.
+    assert generator._backend_kwargs["default_steps"] == 42
+
+
+@pytest.mark.skipif(not HAS_TORCH_AND_BACKEND, reason="torch/diffusers not installed")
+def test_update_generation_defaults_ignores_unknown_keys():
+    """Keys the backend does not expose are skipped, not raised."""
+    from src.generator import GeneratorService
+
+    generator = GeneratorService(
+        images_dir=Path("./test_images"),
+        backend_name="pytorch",
+        default_steps=25,
+    )
+    # Should not raise; unknown attribute is ignored.
+    generator.update_generation_defaults(default_steps=30, not_a_setting=99)
+    assert generator._backend.default_steps == 30
