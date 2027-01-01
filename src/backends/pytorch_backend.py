@@ -106,6 +106,7 @@ from PIL import Image
 
 from .base import BaseBackend
 from ..cancellation import CancellationToken, CancellationError
+from ..model_types import detect_single_file_type
 
 # Lazy import CompelForSDXL only when needed to avoid torchvision import at module load
 if TYPE_CHECKING:
@@ -2110,16 +2111,34 @@ class PyTorchBackend(BaseBackend):
             
             if model_path.is_file() and model_path.suffix in [".safetensors", ".ckpt"]:
                 # Load from single file - device_map: sequential works here
-                # Detect if this is an SDXL model (typically >6GB) vs SD 1.5 (~4GB)
+                # Classify from the .safetensors header (authoritative) and
+                # fall back to the file-size heuristic when the header is
+                # inconclusive. The old size-only check (>5.5 GB means SDXL)
+                # mislabelled SDXL models that lacked an "xl" name and would
+                # misclassify large FLUX checkpoints as SDXL.
                 file_size_gb = model_path.stat().st_size / (1024**3)
-                is_sdxl = file_size_gb > 5.5  # SDXL models are ~6.5-7GB, SD 1.5 is ~4GB
-                
-                if is_sdxl:
+                header_type = detect_single_file_type(model_path)
+                if header_type is None:
+                    header_type = "sdxl" if file_size_gb > 5.5 else "sd15"
+
+                if header_type == "sdxl":
                     logger.info("Detected SDXL single-file model (%.1f GB)", file_size_gb)
                     from diffusers import StableDiffusionXLPipeline
                     pipeline_class = StableDiffusionXLPipeline
                     is_sdxl_result = True  # Enable extra memory optimizations
-                    model_type = "sdxl"  # Override detection for single-file SDXL
+                    model_type = "sdxl"
+                elif header_type == "flux":
+                    logger.info("Detected FLUX single-file model (%.1f GB)", file_size_gb)
+                    from diffusers import FluxPipeline
+                    pipeline_class = FluxPipeline
+                    is_sdxl_result = False
+                    model_type = "flux"
+                elif header_type == "sd3":
+                    logger.info("Detected SD3 single-file model (%.1f GB)", file_size_gb)
+                    from diffusers import StableDiffusion3Pipeline
+                    pipeline_class = StableDiffusion3Pipeline
+                    is_sdxl_result = False
+                    model_type = "sd3"
                 else:
                     logger.info("Detected SD 1.5 single-file model (%.1f GB)", file_size_gb)
                     from diffusers import StableDiffusionPipeline

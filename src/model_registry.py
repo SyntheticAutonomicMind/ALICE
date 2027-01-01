@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .model_types import detect_single_file_type
+
 logger = logging.getLogger(__name__)
 
 
@@ -199,15 +201,24 @@ class ModelRegistry:
     def _detect_model_type(self, path: Path) -> str:
         """
         Detect model type from path.
-        
+
+        Single-file checkpoints are classified from the .safetensors header,
+        which is authoritative; the filename heuristic is only a fallback for
+        files whose header cannot be read.
+
         Args:
             path: Path to model file or directory
-            
+
         Returns:
             Model type string (sd15, sdxl, flux, custom)
         """
+        # Single-file .safetensors: read the header, not the filename.
+        header_type = detect_single_file_type(path)
+        if header_type is not None:
+            return header_type
+
         name_lower = path.name.lower()
-        
+
         # Check for common model type indicators
         if "qwen" in name_lower:
             return "qwen"
@@ -221,7 +232,7 @@ class ModelRegistry:
             return "sd15"
         elif "2-1" in name_lower or "v2-1" in name_lower or "2.1" in name_lower:
             return "sd21"
-        
+
         # Check model_index.json for diffusers models
         if path.is_dir():
             model_index = path / "model_index.json"
@@ -229,7 +240,7 @@ class ModelRegistry:
                 try:
                     with open(model_index) as f:
                         data = json.load(f)
-                    
+
                     class_name = data.get("_class_name", "").lower()
                     if "qwen" in class_name:
                         return "qwen"
@@ -239,7 +250,7 @@ class ModelRegistry:
                         return "flux"
                 except Exception:
                     pass
-        
+
         # Default to sd15
         return "sd15"
     
