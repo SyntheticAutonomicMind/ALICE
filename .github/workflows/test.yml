@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: Copyright (c) 2026 Andrew Wyatt (Fewtarius)
+#
+# ALICE Test Workflow
+#
+# Runs the pytest suite on every push and pull request. This is the safety net
+# for dependency updates and code changes; before it existed, only release.yml
+# ran (on tag push) and nothing tested main.
+#
+# The suite imports src.main, which imports torch, so CI installs the real
+# dependency stack on CPU wheels (no GPU needed to run the tests).
+
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PIP_CONSTRAINT: ${{ github.workspace }}/.ci-constraints.txt
+
+jobs:
+  pytest:
+    name: pytest (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13"]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Pin setuptools for build isolation
+        # setuptools 81+ removed pkg_resources, which some packages need at
+        # build time. Mirrors the PIP_CONSTRAINT used in the Dockerfiles.
+        run: echo "setuptools<81" > "$PIP_CONSTRAINT"
+
+      - name: Install PyTorch (CPU wheels)
+        # torch/torchaudio/torchvision are not in requirements.txt because they
+        # are platform-specific. CPU wheels are sufficient to run the tests.
+        run: |
+          pip install --no-cache-dir --upgrade pip
+          pip install --no-cache-dir \
+            torch torchvision torchaudio \
+            --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install stable-audio-tools (no-deps)
+        # Installed --no-deps because its metadata pulls in flash-attn (needs a
+        # CUDA toolkit to build) and pins an old pandas. Mirrors the Dockerfile.
+        run: pip install --no-cache-dir --no-deps stable-audio-tools
+
+      - name: Install dependencies
+        # requirements.txt minus comments and the stable-audio-tools line, which
+        # was installed above.
+        run: |
+          pip install --no-cache-dir $(grep -vE "^#|^$|^stable-audio-tools" requirements.txt)
+          pip install --no-cache-dir -r requirements-dev.txt
+
+      - name: Run tests
+        run: pytest tests/ -v

@@ -1,0 +1,11 @@
+# ALICE Development / Test Dependencies
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# These are not needed at runtime. Install on top of requirements.txt:
+#   pip install -r requirements.txt -r requirements-dev.txt
+#
+# httpx backs fastapi.testclient (the API tests drive the app in-process).
+
+pytest>=8.0
+pytest-asyncio>=0.24
+httpx>=0.27
