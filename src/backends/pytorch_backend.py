@@ -1016,9 +1016,15 @@ class PyTorchBackend(BaseBackend):
         return list(reversed(self._cpu_cache.keys()))
     
     def get_queue_depth(self) -> int:
-        """Get current number of pending generation requests."""
-        return self._pending_requests
-    
+        """Get number of requests waiting for a generation slot.
+
+        ``_pending_requests`` counts every in-flight request, including the
+        ones currently holding a semaphore slot.  Callers render this value as
+        "pending", so the active requests are subtracted to avoid counting a
+        running generation as both active and pending.
+        """
+        return max(0, self._pending_requests - self.get_active_generations())
+
     def get_active_generations(self) -> int:
         """Get number of currently executing generations."""
         # Number of currently executing = total pending - waiting in queue

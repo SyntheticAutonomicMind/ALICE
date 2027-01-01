@@ -788,3 +788,64 @@ class TestNonBlockingCleanup:
         assert "_bg_cleanup_tasks" in source, (
             "Cleanup tasks are not tracked in _bg_cleanup_tasks (risk of GC)"
         )
+
+
+# ---------------------------------------------------------------------------
+# Queue accounting tests
+# ---------------------------------------------------------------------------
+
+class TestQueueAccounting:
+    """get_queue_depth must report waiting requests only, not in-flight.
+
+    _pending_requests counts every request between entry and exit, including
+    the one(s) currently holding a semaphore slot. The dashboard renders
+    queueDepth as "pending" alongside activeGenerations, so returning the raw
+    in-flight count double-counts a running generation as both active and
+    pending ("1 generating, 1 pending" for a single job).
+    """
+
+    def _make_backend(self, max_concurrent=1):
+        return pytorch_backend.PyTorchBackend(
+            images_dir=Path("./test_images"),
+            force_cpu=True,
+            enable_torch_compile=False,
+            max_concurrent_generations=max_concurrent,
+        )
+
+    def test_single_active_request_has_empty_queue(self):
+        """One running generation: active=1, pending=0 (was active=1, pending=1)."""
+        backend = self._make_backend(max_concurrent=1)
+        backend._pending_requests = 1
+        assert backend.get_active_generations() == 1
+        assert backend.get_queue_depth() == 0
+
+    def test_active_plus_waiting(self):
+        """max_concurrent=1 with one running and one waiting: active=1, pending=1."""
+        backend = self._make_backend(max_concurrent=1)
+        backend._pending_requests = 2
+        assert backend.get_active_generations() == 1
+        assert backend.get_queue_depth() == 1
+
+    def test_idle_reports_zero_both(self):
+        """No requests: both counters zero."""
+        backend = self._make_backend(max_concurrent=1)
+        backend._pending_requests = 0
+        assert backend.get_active_generations() == 0
+        assert backend.get_queue_depth() == 0
+
+    def test_concurrent_active_not_counted_as_pending(self):
+        """max_concurrent=2 with two running: active=2, pending=0."""
+        backend = self._make_backend(max_concurrent=2)
+        backend._pending_requests = 2
+        assert backend.get_active_generations() == 2
+        assert backend.get_queue_depth() == 0
+
+    def test_active_plus_pending_invariant(self):
+        """active + pending always equals total in-flight requests."""
+        backend = self._make_backend(max_concurrent=2)
+        for inflight in range(0, 6):
+            backend._pending_requests = inflight
+            assert (
+                backend.get_active_generations() + backend.get_queue_depth()
+                == inflight
+            ), f"invariant broken at inflight={inflight}"
