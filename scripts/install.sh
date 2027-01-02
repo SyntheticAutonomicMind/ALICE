@@ -256,8 +256,13 @@ create_venv() {
         fi
     fi
     
-    # Install remaining dependencies (excluding torch packages from requirements.txt)
-    "${INSTALL_DIR}/venv/bin/pip" install -r "${INSTALL_DIR}/requirements.txt"
+    # Install remaining dependencies (excluding torch packages from requirements.txt).
+    # stable-audio-tools is installed with --no-deps first: its metadata pins
+    # pandas==2.0.2, which has no Python 3.13 wheel and conflicts with the
+    # pandas>=2.2.3 floor declared in requirements.txt. It also pulls flash-attn,
+    # which needs a CUDA toolkit to build from source. Same approach as the Dockerfiles.
+    "${INSTALL_DIR}/venv/bin/pip" install --no-deps stable-audio-tools
+    "${INSTALL_DIR}/venv/bin/pip" install $(grep -vE "^#|^$|^stable-audio-tools" "${INSTALL_DIR}/requirements.txt")
     
     # Set ownership
     if [[ "$OS" == "linux" ]]; then
